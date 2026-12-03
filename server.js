@@ -11,6 +11,9 @@ const crypto = require("crypto");
 const net = require("node:net");
 const fs = require("fs/promises");
 const path = require("path");
+const {
+  parseBackupKey, appendAuditLog, encryptBackup, decryptBackup, unlinkKey
+} = require("./security-utils");
 
 const app = express();
 app.disable("x-powered-by");
@@ -23,6 +26,11 @@ const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const ADMIN_PASSWORD_HASH = bcrypt.hash(ADMIN_PASSWORD, 10);
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "data", "store.json");
 const PUBLIC_DIR = path.join(__dirname, "public");
+const BACKUP_DIR = path.join(path.dirname(DATA_FILE), "backups");
+const BACKUP_RETENTION = 30;
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
+const TELEGRAM_CHAT_IDS = process.env.TELEGRAM_CHAT_IDS || "";
+const telegramCooldowns = new Map();
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "").split(",").map(v => v.trim()).filter(Boolean);
 const SUBSCRIPTION_INTERNAL_SECRET = process.env.SUBSCRIPTION_INTERNAL_SECRET || "";
 const SUBSCRIPTION_PUBLIC_BASE_URL = String(process.env.SUBSCRIPTION_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
@@ -122,7 +130,7 @@ function getDurationInfo(value) {
 }
 
 const defaultSettings = () => ({ basePrice: 1, maintenance: { client: false, reseller: false, clientStartedAt: null }, adminPasswordHash: "", adminSessionVersion: 0, adminPasswordChangedAt: null });
-const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
+const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
 let queue = Promise.resolve();
 
 async function readStore() {
@@ -135,6 +143,7 @@ async function readStore() {
       activations: Array.isArray(parsed.activations) ? parsed.activations : [],
       claimSessions: Array.isArray(parsed.claimSessions) ? parsed.claimSessions : [],
       offerwallTransactions: Array.isArray(parsed.offerwallTransactions) ? parsed.offerwallTransactions : [],
+      auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs.slice(-10000) : [],
       settings: (() => {
         const saved = parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {};
         const maintenance = saved.maintenance && typeof saved.maintenance === "object" ? saved.maintenance : {};
@@ -280,6 +289,181 @@ function requireAuth(role) {
   };
 }
 
+
+const backupEncryptionKey = () => parseBackupKey(process.env.BACKUP_ENCRYPTION_KEY);
+const telegramConfigured = () =>
+  Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_IDS.split(",").some(id => /^-?\\d+$/.test(id.trim())));
+
+async function recordSecurityEvent(event) {
+  const record = await mutateStore(store => appendAuditLog(store, event));
+  if (event && event.notify === true) {
+    sendTelegramSecurityAlert(record).catch(() => {});
+  }
+  return record;
+}
+
+async function sendTelegramSecurityAlert(record) {
+  if (!telegramConfigured()) return false;
+  const key = String(record.eventType || "event") + ":" + String(record.metadata?.keySuffix || "none");
+  const now = Date.now();
+  const last = telegramCooldowns.get(key) || 0;
+  if (now - last < 5 * 60 * 1000) return false;
+  telegramCooldowns.set(key, now);
+  if (telegramCooldowns.size > 1000) {
+    for (const [entry, time] of telegramCooldowns) if (now - time > 60 * 60 * 1000) telegramCooldowns.delete(entry);
+  }
+  const labels = {
+    happ_hwid_bound: "تم ربط جهاز Happ لأول مرة",
+    happ_hwid_mismatch: "محاولة مشاركة اشتراك من جهاز آخر",
+    key_locked_another_device: "محاولة إدخال المفتاح من جهاز آخر",
+    key_disabled: "تم إيقاف مفتاح",
+    repeated_invalid_access: "تكررت محاولات وصول غير صالحة"
+  };
+  const suffix = record.metadata?.keySuffix ? "****" + record.metadata.keySuffix : "غير معروف";
+  const message = [
+    "🚨 HAX_NON_ROOT",
+    "الحدث: " + (labels[record.eventType] || record.eventType),
+    "المفتاح: " + suffix,
+    "الوقت: " + new Date(record.at).toLocaleString("en-GB", { timeZone: "UTC" }) + " UTC"
+  ].join("\\n");
+  const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(id => /^-?\\d+$/.test(id));
+  const results = await Promise.allSettled(chats.map(chat_id => fetch(
+    "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id, text: message, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(5000)
+    }
+  )));
+  return results.some(result => result.status === "fulfilled" && result.value.ok);
+}
+
+async function listSecurityBackups() {
+  await fs.mkdir(BACKUP_DIR, { recursive: true });
+  const names = await fs.readdir(BACKUP_DIR);
+  const files = [];
+  for (const name of names) {
+    if (!/^hax-(?:daily|manual|pre-restore)-backup-[A-Za-z0-9-]+\\.json\\.gz\\.enc$/.test(name)) continue;
+    try {
+      const stat = await fs.stat(path.join(BACKUP_DIR, name));
+      if (stat.isFile()) files.push({
+        id: name, kind: name.includes("-daily-") ? "daily" : (name.includes("-pre-restore-") ? "pre-restore" : "manual"),
+        createdAt: stat.mtime.toISOString(), sizeBytes: stat.size
+      });
+    } catch {}
+  }
+  return files.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+}
+
+async function pruneSecurityBackups() {
+  const files = await listSecurityBackups();
+  for (const item of files.slice(BACKUP_RETENTION)) {
+    await fs.unlink(path.join(BACKUP_DIR, item.id)).catch(() => {});
+  }
+}
+
+async function createEncryptedSecurityBackup(kind = "manual") {
+  const key = backupEncryptionKey();
+  if (!key) {
+    const error = new Error("BACKUP_ENCRYPTION_KEY_MISSING");
+    error.code = "BACKUP_ENCRYPTION_KEY_MISSING";
+    throw error;
+  }
+  await fs.mkdir(BACKUP_DIR, { recursive: true });
+  const store = await readStore();
+  const payload = encryptBackup(Buffer.from(JSON.stringify(store)), key);
+  const stamp = new Date().toISOString().replace(/[^0-9TZ-]/g, "-");
+  const id = "hax-" + kind + "-backup-" + stamp + "-" + crypto.randomBytes(4).toString("hex") + ".json.gz.enc";
+  await fs.writeFile(path.join(BACKUP_DIR, id), payload, { encoding: "binary", mode: 0o600, flag: "wx" });
+  await pruneSecurityBackups();
+  const stat = await fs.stat(path.join(BACKUP_DIR, id));
+  return { id, kind, createdAt: stat.mtime.toISOString(), sizeBytes: stat.size };
+}
+
+async function runSecurityMaintenance() {
+  try {
+    const now = Date.now();
+    await mutateStore(store => {
+      for (const key of store.keys) {
+        const expiry = Date.parse(key.expiresAt || "");
+        if (Number.isFinite(expiry) && expiry <= now && !key.expiryAuditAt) {
+          key.expiryAuditAt = new Date(expiry).toISOString();
+          appendAuditLog(store, {
+            actorRole: "system", eventType: "key_expired", targetType: "key", targetId: key.id,
+            metadata: { keySuffix: String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4) }
+          });
+        }
+      }
+    });
+    if (!backupEncryptionKey()) return;
+    const backups = await listSecurityBackups();
+    const latest = backups[0];
+    if (!latest || now - Date.parse(latest.createdAt) >= 24 * 60 * 60 * 1000) {
+      await createEncryptedSecurityBackup("daily");
+    }
+  } catch (error) {
+    console.warn("[SECURITY_MAINTENANCE] " + (error.code || "MAINTENANCE_FAILED"));
+  }
+}
+
+const securityLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: "draft-7",
+  legacyHeaders: false, message: { error: "محاولات كثيرة على أدوات الحماية. حاول لاحقاً." }
+});
+
+function securityRequestAudit(req, res, next) {
+  let responseBody = null;
+  const originalJson = res.json.bind(res);
+  res.json = body => {
+    responseBody = body;
+    return originalJson(body);
+  };
+  res.once("finish", () => {
+    if (req.auth && ["POST", "PATCH", "PUT", "DELETE"].includes(req.method) &&
+        (req.path.startsWith("/api/admin/") || req.path.startsWith("/api/reseller/"))) {
+      const p = req.path;
+      let eventType = req.auth.role + "_action";
+      if (/\\/keys$/.test(p) && req.method === "POST") eventType = "key_created";
+      else if (/\\/keys\\//.test(p) && /\\/reset$|\\/unlink$/.test(p)) eventType = "key_device_unlinked";
+      else if (/\\/keys\\//.test(p) && req.method === "DELETE") eventType = "key_deleted";
+      else if (/\\/keys\\//.test(p) && req.method === "PATCH") {
+        eventType = req.body?.isActive === false ? "key_disabled" : (req.body?.isActive === true ? "key_enabled" : "key_updated");
+      } else if (/\\/resellers$/.test(p) && req.method === "POST") eventType = "reseller_created";
+      else if (/\\/resellers\\//.test(p) && req.method === "DELETE") eventType = "reseller_deleted";
+      else if (/\\/balance$/.test(p)) eventType = "reseller_balance_changed";
+      else if (p.includes("/maintenance")) eventType = "maintenance_changed";
+      const keyId = req.params?.id || null;
+      const notify = eventType === "key_disabled";
+      recordSecurityEvent({
+        actorRole: req.auth.role, actorId: req.auth.sub, eventType,
+        targetType: /keys/.test(p) ? "key" : (/resellers/.test(p) ? "reseller" : "settings"),
+        targetId: keyId,
+        notify,
+        metadata: {
+          method: req.method, route: p, httpStatus: res.statusCode,
+          ...(req.body?.amount !== undefined ? { amount: req.body.amount } : {})
+        }
+      }).catch(() => {});
+    }
+
+    if (req.path === "/api/verify" && responseBody && responseBody.valid === false) {
+      const reason = String(responseBody.reason || "");
+      if (["key_locked_another_device", "subscription_distribution_banned", "code_not_found", "code_disabled"].includes(reason)) {
+        const suffix = String(req.body?.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4);
+        const eventType = reason === "key_locked_another_device" ? "key_locked_another_device" :
+          (reason === "subscription_distribution_banned" ? "subscription_distribution_banned" : "invalid_key_attempt");
+        recordSecurityEvent({
+          actorRole: "client", eventType, targetType: "key",
+          metadata: { keySuffix: suffix, reason },
+          notify: reason === "key_locked_another_device" || reason === "subscription_distribution_banned"
+        }).catch(() => {});
+      }
+    }
+  });
+  next();
+}
+
 function licenseStatus(key, maintenanceStartedAt = null) {
   const now = Date.now();
   const originalExpiry = key.expiresAt ? Date.parse(key.expiresAt) : NaN;
@@ -327,19 +511,199 @@ app.post("/api/auth/admin/login", authLimiter, async (req, res) => {
   const expectedHash = store.settings.adminPasswordHash || await ADMIN_PASSWORD_HASH;
   const validUser = username === ADMIN_USERNAME;
   const validPass = await bcrypt.compare(password, expectedHash);
-  if (!validUser || !validPass) return res.status(401).json({ error: "بيانات الدخول غير صحيحة." });
+  if (!validUser || !validPass) {
+    await recordSecurityEvent({ actorRole: "anonymous", eventType: "admin_login_failed", targetType: "system", metadata: { reason: "invalid_credentials" } });
+    return res.status(401).json({ error: "بيانات الدخول غير صحيحة." });
+  }
+  await recordSecurityEvent({ actorRole: "admin", actorId: "admin", eventType: "admin_login_success", targetType: "system" });
   return res.json({ token: issueToken("admin", "admin", store.settings.adminSessionVersion || 0), role: "admin", expiresIn: 28800 });
 });
 
 app.post("/api/auth/reseller/login", authLimiter, async (req, res) => {
   const code = String(req.body?.code || "").trim().toUpperCase();
-  if (code.length < 8 || code.length > 80) return res.status(401).json({ error: "رمز الموزع غير صحيح." });
+  if (code.length < 8 || code.length > 80) {
+    await recordSecurityEvent({ actorRole: "anonymous", eventType: "reseller_login_failed", targetType: "system", metadata: { reason: "invalid_code_format" } });
+    return res.status(401).json({ error: "رمز الموزع غير صحيح." });
+  }
   const store = await readStore();
   if (store.settings.maintenance.reseller) return res.status(503).json({ error: "لوحة الموزعين تحت الصيانة حالياً." });
   const reseller = store.resellers.find(item => item.codeHash === sha256(code));
-  if (!reseller) return res.status(401).json({ error: "رمز الموزع غير صحيح." });
+  if (!reseller) {
+    await recordSecurityEvent({ actorRole: "anonymous", eventType: "reseller_login_failed", targetType: "system", metadata: { reason: "unknown_reseller_code" } });
+    return res.status(401).json({ error: "رمز الموزع غير صحيح." });
+  }
+  await recordSecurityEvent({ actorRole: "reseller", actorId: reseller.id, eventType: "reseller_login_success", targetType: "reseller", targetId: reseller.id });
   return res.json({ token: issueToken(reseller.id, "reseller"), role: "reseller", expiresIn: 28800 });
 });
+
+
+app.get("/api/admin/security/overview", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const store = await readStore();
+  const now = Date.now();
+  const expired = key => {
+    const status = licenseStatus(key, store.settings.maintenance.client ? store.settings.maintenance.clientStartedAt : null);
+    return status.expired;
+  };
+  const backups = await listSecurityBackups().catch(() => []);
+  const recentEvents = (store.auditLogs || []).filter(item => Date.parse(item.at || "") >= now - 24 * 60 * 60 * 1000);
+  const failed = recentEvents.filter(item =>
+    /failed|invalid|locked|mismatch|distribution_banned/.test(item.eventType)
+  ).length;
+  res.json({
+    keys: store.keys.length,
+    activeKeys: store.keys.filter(key => key.isActive !== false && key.banReason !== "subscription_distribution" && !expired(key)).length,
+    expiredKeys: store.keys.filter(expired).length,
+    bannedKeys: store.keys.filter(key => key.banReason === "subscription_distribution").length,
+    deviceBound: store.activations.filter(item => Boolean(item.subscriptionHwidHash)).length,
+    notDeviceBound: store.activations.filter(item => !item.subscriptionHwidHash).length,
+    recentFailedAttempts: failed,
+    auditCount: (store.auditLogs || []).length,
+    telegramConfigured: telegramConfigured(),
+    backupConfigured: Boolean(backupEncryptionKey()),
+    backupRetention: BACKUP_RETENTION,
+    latestBackup: backups[0] || null
+  });
+});
+
+app.get("/api/admin/security/events", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const store = await readStore();
+  const limit = Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
+  const before = req.query.before ? Date.parse(String(req.query.before)) : Infinity;
+  const events = (store.auditLogs || [])
+    .filter(item => Number.isFinite(Date.parse(item.at || "")) && Date.parse(item.at) < before)
+    .sort((a, b) => Date.parse(b.at) - Date.parse(a.at))
+    .slice(0, limit);
+  res.json({ events, nextBefore: events.length === limit ? events[events.length - 1].at : null });
+});
+
+app.get("/api/admin/security/devices", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const store = await readStore();
+  const devices = store.keys.slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(key => {
+    const activation = store.activations.find(item => item.keyId === key.id) || null;
+    const reseller = store.resellers.find(item => item.id === key.resellerId);
+    const status = licenseStatus(key, store.settings.maintenance.client ? store.settings.maintenance.clientStartedAt : null);
+    return {
+      id: key.id,
+      keySuffix: String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase(),
+      resellerLabel: reseller ? reseller.label : "الإدارة",
+      status: key.banReason === "subscription_distribution" ? "BANNED" : (key.isActive === false ? "STOPPED" : status.status),
+      deviceModel: activation ? (activation.deviceModel || "غير معروف") : null,
+      platform: activation ? (activation.devicePlatform || "") : null,
+      activatedAt: activation ? activation.activatedAt : null,
+      happHwidBound: Boolean(activation && activation.subscriptionHwidHash),
+      happHwidBoundAt: activation ? activation.subscriptionHwidBoundAt || null : null,
+      distributionAttemptAt: key.distributionAttempt?.attemptedAt || key.bannedAt || null,
+      distributionBanned: key.banReason === "subscription_distribution"
+    };
+  });
+  res.json({ devices });
+});
+
+app.post("/api/admin/security/keys/:id/unlink", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const result = await mutateStore(store => unlinkKey(store, req.params.id));
+  if (!result) return res.status(404).json({ error: "المفتاح غير موجود." });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub, eventType: "key_device_unlinked",
+    targetType: "key", targetId: req.params.id,
+    metadata: { keySuffix: String(result.key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4), count: result.removed }
+  });
+  res.json({ ok: true, unlinkedDevices: result.removed, message: "تم إلغاء ربط الجهاز وإبطال رابط Happ القديم." });
+});
+
+app.post("/api/admin/security/backup", requireAuth("admin"), securityLimiter, async (req, res) => {
+  try {
+    const backup = await createEncryptedSecurityBackup("manual");
+    await recordSecurityEvent({
+      actorRole: "admin", actorId: req.auth.sub, eventType: "manual_backup_created",
+      targetType: "backup", targetId: backup.id,
+      metadata: { backupId: backup.id, sizeBytes: backup.sizeBytes }
+    });
+    res.status(201).json({ ok: true, backup });
+  } catch (error) {
+    const missing = error.code === "BACKUP_ENCRYPTION_KEY_MISSING";
+    res.status(missing ? 503 : 500).json({
+      error: missing ? "أضف BACKUP_ENCRYPTION_KEY بطول 64 حرفاً سداسياً لتفعيل النسخ الاحتياطي المشفّر." : "تعذر إنشاء النسخة الاحتياطية."
+    });
+  }
+});
+
+app.get("/api/admin/security/backup/list", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const backups = await listSecurityBackups().catch(() => []);
+  res.json({ backups, configured: Boolean(backupEncryptionKey()), retention: BACKUP_RETENTION });
+});
+
+app.get("/api/admin/security/backup/:id/download", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const id = String(req.params.id || "");
+  if (path.basename(id) !== id || !/^hax-(?:daily|manual|pre-restore)-backup-[A-Za-z0-9-]+\\.json\\.gz\\.enc$/.test(id)) {
+    return res.status(400).json({ error: "معرّف النسخة غير صالح." });
+  }
+  try {
+    const filename = path.join(BACKUP_DIR, id);
+    await fs.access(filename);
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Disposition", 'attachment; filename="' + id + '"');
+    res.setHeader("Cache-Control", "no-store");
+    return res.sendFile(filename);
+  } catch {
+    return res.status(404).json({ error: "النسخة الاحتياطية غير موجودة." });
+  }
+});
+
+app.post("/api/admin/security/backup/:id/restore", requireAuth("admin"), securityLimiter, async (req, res) => {
+  if (req.body?.confirm !== "RESTORE") return res.status(400).json({ error: "اكتب RESTORE في خانة التأكيد لإتمام الاستعادة." });
+  const id = String(req.params.id || "");
+  if (path.basename(id) !== id || !/^hax-(?:daily|manual|pre-restore)-backup-[A-Za-z0-9-]+\\.json\\.gz\\.enc$/.test(id)) {
+    return res.status(400).json({ error: "معرّف النسخة غير صالح." });
+  }
+  const key = backupEncryptionKey();
+  if (!key) return res.status(503).json({ error: "مفتاح تشفير النسخ الاحتياطية غير مضبوط." });
+  try {
+    const encrypted = await fs.readFile(path.join(BACKUP_DIR, id));
+    const restored = JSON.parse(decryptBackup(encrypted, key).toString("utf8"));
+    if (!restored || !Array.isArray(restored.keys) || !Array.isArray(restored.activations) ||
+        !Array.isArray(restored.resellers) || !restored.settings || typeof restored.settings !== "object") {
+      return res.status(400).json({ error: "محتوى النسخة غير صالح." });
+    }
+    const beforeRestore = await createEncryptedSecurityBackup("pre-restore");
+    await mutateStore(store => {
+      for (const name of Object.keys(store)) delete store[name];
+      Object.assign(store, restored);
+      if (!Array.isArray(store.auditLogs)) store.auditLogs = [];
+    });
+    await recordSecurityEvent({
+      actorRole: "admin", actorId: req.auth.sub, eventType: "backup_restored",
+      targetType: "backup", targetId: id, metadata: { backupId: id }
+    });
+    res.json({ ok: true, restored: id, safetyBackup: beforeRestore.id });
+  } catch {
+    res.status(400).json({ error: "تعذر قراءة النسخة. تحقق من صحتها ومن مفتاح التشفير." });
+  }
+});
+
+app.get("/api/admin/security/health", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  let volumeWritable = false;
+  try {
+    await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
+    const probe = path.join(path.dirname(DATA_FILE), ".hax-health-" + crypto.randomBytes(6).toString("hex"));
+    await fs.writeFile(probe, "ok", { flag: "wx", mode: 0o600 });
+    await fs.unlink(probe);
+    volumeWritable = true;
+  } catch {}
+  const backups = await listSecurityBackups().catch(() => []);
+  res.json({
+    ok: volumeWritable,
+    api: "online",
+    dataVolumeWritable: volumeWritable,
+    dataFileReadable: await fs.access(DATA_FILE).then(() => true).catch(() => false),
+    telegramConfigured: telegramConfigured(),
+    backupConfigured: Boolean(backupEncryptionKey()),
+    backupCount: backups.length,
+    latestBackup: backups[0] || null,
+    checkedAt: new Date().toISOString()
+  });
+});
+
+app.use(securityRequestAudit);
 
 app.get("/api/admin/overview", requireAuth("admin"), async (_req, res) => {
   const store = await readStore();
@@ -1064,27 +1428,39 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     // Bind the encrypted URL to Happ's stable per-installation HWID.
     // A later refresh from a different HWID proves that the link was copied
     // to another Happ installation: revoke the key and every URL immediately.
+    let didBindHwid = false;
+    const keySuffix = String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase();
     if (!activation.subscriptionHwidHash) {
       activation.subscriptionHwidHash = happHwidHash;
       activation.subscriptionHwidBoundAt = new Date().toISOString();
+      didBindHwid = true;
     } else if (activation.subscriptionHwidHash !== happHwidHash) {
       key.isActive = false;
       key.banReason = "subscription_distribution";
       key.bannedAt = new Date().toISOString();
       key.distributionAttempt = {
         source: "happ_hwid_mismatch",
-        attemptedHwidHash: happHwidHash,
         attemptedAt: key.bannedAt
       };
-      return { status: "distribution_banned" };
+      return { status: "distribution_banned", auditEvent: "happ_hwid_mismatch", keyId: key.id, keySuffix };
     }
 
     const filename = SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
       ? key.subscriptionFile
       : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json");
-    const keySuffix = String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase();
-    return { status: "active", filename, expires_at: key.expiresAt, key_suffix: keySuffix };
+    return {
+      status: "active", filename, expires_at: key.expiresAt, key_suffix: keySuffix,
+      auditEvent: didBindHwid ? "happ_hwid_bound" : null, keyId: key.id, keySuffix
+    };
   });
+
+  if (decision.auditEvent) {
+    await recordSecurityEvent({
+      actorRole: "client", eventType: decision.auditEvent, targetType: "key",
+      targetId: decision.keyId, metadata: { keySuffix: decision.keySuffix },
+      notify: true
+    });
+  }
 
   if (decision.status === "not_found") return res.status(404).json({ ok: false, not_found: true });
   if (decision.status === "distribution_banned") {
@@ -1125,6 +1501,7 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
 
     if (key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) return { valid: false, reason: "code_expired" };
 
+    let wasNewActivation = false;
     let activation = store.activations.find(item => item.keyId === key.id && item.deviceId === deviceId);
     if (activation) {
       if (deviceModel !== "الموديل غير متاح") activation.deviceModel = deviceModel;
@@ -1143,6 +1520,7 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
         activatedAt: new Date().toISOString()
       };
       store.activations.push(activation);
+      wasNewActivation = true;
     }
 
     if (!key.expiresAt) key.expiresAt = new Date(Date.now() + Number(key.durationMs || 0)).toISOString();
@@ -1155,11 +1533,30 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
       max_devices: key.devices,
       activationId: activation.id,
       subscriptionToken,
-      happ_url: activation.happUrlEncrypted || null
+      happ_url: activation.happUrlEncrypted || null,
+      auditKeyId: key.id,
+      auditKeySuffix: String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase(),
+      wasNewActivation
     };
   });
 
-  if (!result.valid) return res.json(result);
+  if (!result.valid) {
+    if (result.reason === "key_locked_another_device" || result.reason === "subscription_distribution_banned") {
+      const suffix = String(req.body?.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase();
+      await recordSecurityEvent({
+        actorRole: "client", eventType: result.reason, targetType: "key",
+        metadata: { keySuffix: suffix, reason: result.reason },
+        notify: true
+      });
+    }
+    return res.json(result);
+  }
+  if (result.wasNewActivation) {
+    await recordSecurityEvent({
+      actorRole: "client", eventType: "key_activated", targetType: "key", targetId: result.auditKeyId,
+      metadata: { keySuffix: result.auditKeySuffix, deviceModel, platform: devicePlatform }
+    });
+  }
   let happUrl = result.happ_url;
   if (!happUrl || !happUrl.startsWith("happ://crypt5/")) {
     const subscriptionUrl = SUBSCRIPTION_PUBLIC_BASE_URL + "/s/" + encodeURIComponent(result.subscriptionToken);
@@ -1240,5 +1637,8 @@ async function start() {
   }
 
   app.listen(PORT, () => console.log("HAX_RESELLER listening on port " + PORT));
+  const securityTimer = setInterval(() => { runSecurityMaintenance().catch(() => {}); }, 60 * 60 * 1000);
+  securityTimer.unref();
+  setTimeout(() => { runSecurityMaintenance().catch(() => {}); }, 15000).unref();
 }
 start().catch(error => { console.error("Startup failed:", error); process.exit(1); });
