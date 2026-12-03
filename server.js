@@ -886,6 +886,8 @@ app.post("/api/admin/keys/:id/reset", requireAuth("admin"), async (req, res) => 
       delete key.bannedAt;
       delete key.distributionAttempt;
     }
+    // A reset creates a fresh activation with a fresh Happ HWID binding.
+
     return before - store.activations.length;
   });
   if (result === null) return res.status(404).json({ error: "المفتاح غير موجود." });
@@ -1041,9 +1043,11 @@ app.get("/api/private/subscription/:token", async (req, res) => {
   const token = String(req.params.token || "");
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(404).type("text/plain").send("Not found");
 
-  const fingerprint = String(req.get("x-hax-client-fingerprint") || "").trim().toLowerCase();
-  if (fingerprint && !/^[a-f0-9]{64}$/.test(fingerprint)) {
-    return res.status(404).type("text/plain").send("Not found");
+  // The public Railway proxy hashes Happ's x-hwid header before forwarding it.
+  // Only the hash is stored; raw device identifiers are never persisted or logged.
+  const happHwidHash = String(req.get("x-hax-hwid-hash") || "").trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(happHwidHash)) {
+    return res.status(428).json({ ok: false, reason: "happ_hwid_required" });
   }
 
   const decision = await mutateStore(store => {
@@ -1057,22 +1061,22 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     }
     if (store.settings.maintenance.client) return { status: "maintenance" };
 
-    // Best-effort Happ-client binding: first real Happ fetch pins this opaque URL
-    // to a network/client fingerprint. A different fingerprint revokes the key.
-    if (fingerprint) {
-      if (!activation.subscriptionClientFingerprint) {
-        activation.subscriptionClientFingerprint = fingerprint;
-        activation.subscriptionClientBoundAt = new Date().toISOString();
-      } else if (activation.subscriptionClientFingerprint !== fingerprint) {
-        key.isActive = false;
-        key.banReason = "subscription_distribution";
-        key.bannedAt = new Date().toISOString();
-        key.distributionAttempt = {
-          source: "subscription_url_fingerprint_mismatch",
-          attemptedAt: key.bannedAt
-        };
-        return { status: "distribution_banned" };
-      }
+    // Bind the encrypted URL to Happ's stable per-installation HWID.
+    // A later refresh from a different HWID proves that the link was copied
+    // to another Happ installation: revoke the key and every URL immediately.
+    if (!activation.subscriptionHwidHash) {
+      activation.subscriptionHwidHash = happHwidHash;
+      activation.subscriptionHwidBoundAt = new Date().toISOString();
+    } else if (activation.subscriptionHwidHash !== happHwidHash) {
+      key.isActive = false;
+      key.banReason = "subscription_distribution";
+      key.bannedAt = new Date().toISOString();
+      key.distributionAttempt = {
+        source: "happ_hwid_mismatch",
+        attemptedHwidHash: happHwidHash,
+        attemptedAt: key.bannedAt
+      };
+      return { status: "distribution_banned" };
     }
 
     const filename = SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
@@ -1128,16 +1132,10 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
     } else {
       const alreadyBound = store.activations.find(item => item.keyId === key.id);
       if (alreadyBound) {
-        // A second device attempting the same key is treated as subscription distribution.
-        key.isActive = false;
-        key.banReason = "subscription_distribution";
-        key.bannedAt = new Date().toISOString();
-        key.distributionAttempt = {
-          deviceHash: sha256(deviceId),
-          deviceModel,
-          devicePlatform,
-          attemptedAt: key.bannedAt
-        };
+        // A plain key entry on another browser/device is a normal device lock,
+        // not proof that the encrypted Happ subscription URL was distributed.
+        // Keep the owner's activation and key active; only a mismatched Happ HWID
+        // request at the private subscription gateway triggers the distribution ban.
         return { valid: false, reason: "key_locked_another_device" };
       }
       activation = {
