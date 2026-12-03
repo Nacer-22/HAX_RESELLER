@@ -34,6 +34,7 @@ const telegramCooldowns = new Map();
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "").split(",").map(v => v.trim()).filter(Boolean);
 const SUBSCRIPTION_INTERNAL_SECRET = process.env.SUBSCRIPTION_INTERNAL_SECRET || "";
 const SUBSCRIPTION_PUBLIC_BASE_URL = String(process.env.SUBSCRIPTION_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
+const HAX_SITE_PROXY_SECRET = process.env.HAX_SITE_PROXY_SECRET || "";
 const SUBSCRIPTION_CONFIG_FILE = process.env.SUBSCRIPTION_CONFIG_FILE || "7WAY.json";
 const OFFERWALLME_PUBLIC_API_KEY = process.env.OFFERWALLME_PUBLIC_API_KEY || "";
 const OFFERWALLME_PRIVATE_SECRET = process.env.OFFERWALLME_PRIVATE_SECRET || "";
@@ -131,7 +132,7 @@ function getDurationInfo(value) {
 }
 
 const defaultSettings = () => ({ basePrice: 1, maintenance: { client: false, reseller: false, clientStartedAt: null }, adminPasswordHash: "", adminSessionVersion: 0, adminPasswordChangedAt: null });
-const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
+const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], siteVisitors: [], siteBans: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
 let queue = Promise.resolve();
 
 async function readStore() {
@@ -145,6 +146,8 @@ async function readStore() {
       claimSessions: Array.isArray(parsed.claimSessions) ? parsed.claimSessions : [],
       offerwallTransactions: Array.isArray(parsed.offerwallTransactions) ? parsed.offerwallTransactions : [],
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs.slice(-10000) : [],
+      siteVisitors: Array.isArray(parsed.siteVisitors) ? parsed.siteVisitors.slice(0, 10000) : [],
+      siteBans: Array.isArray(parsed.siteBans) ? parsed.siteBans.slice(0, 5000) : [],
       settings: (() => {
         const saved = parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {};
         const maintenance = saved.maintenance && typeof saved.maintenance === "object" ? saved.maintenance : {};
@@ -429,6 +432,41 @@ const securityLimiter = rateLimit({
   windowMs: 15 * 60 * 1000, limit: 30, standardHeaders: "draft-7",
   legacyHeaders: false, message: { error: "محاولات كثيرة على أدوات الحماية. حاول لاحقاً." }
 });
+
+
+function siteProxySecretMatches(value) {
+  const actual = Buffer.from(String(value || ""), "utf8");
+  const expected = Buffer.from(HAX_SITE_PROXY_SECRET, "utf8");
+  return expected.length >= 48 && actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+function siteProxyGate(req, res, next) {
+  if (!siteProxySecretMatches(req.get("x-hax-proxy-secret"))) {
+    return res.status(404).json({ error: "Not found" });
+  }
+  const ip = String(req.get("x-hax-client-ip") || "").trim();
+  if (!net.isIP(ip)) return res.status(400).json({ error: "عنوان IP غير صالح." });
+  req.haxSiteIp = ip;
+  next();
+}
+
+async function siteIpGate(req, res, next) {
+  return siteProxyGate(req, res, async () => {
+    try {
+      const store = await readStore();
+      const ban = store.siteBans.find(item => item.active !== false && item.ip === req.haxSiteIp);
+      if (ban) {
+        return res.status(403).json({
+          blocked: true, reason: "site_ip_banned",
+          error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT."
+        });
+      }
+      next();
+    } catch (error) {
+      next(error);
+    }
+  });
+}
 
 function securityRequestAudit(req, res, next) {
   let responseBody = null;
@@ -724,6 +762,165 @@ app.get("/api/admin/security/health", requireAuth("admin"), securityLimiter, asy
 
 app.use(securityRequestAudit);
 
+app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
+  try {
+    const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
+    if (!/^[A-Za-z0-9_-]{16,128}$/.test(visitorId)) {
+      return res.status(400).json({ error: "معرّف الزيارة غير صالح." });
+    }
+    const visitorHash = sha256(visitorId);
+    const now = new Date().toISOString();
+    const userAgent = String(req.get("user-agent") || "").slice(0, 240);
+    const page = String(req.get("x-hax-page") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
+    const referrer = String(req.get("referer") || "").slice(0, 300);
+    const result = await mutateStore(store => {
+      const ban = store.siteBans.find(item => item.active !== false && item.ip === req.haxSiteIp);
+      if (ban) return { blocked: true };
+      let visitor = store.siteVisitors.find(item => item.visitorHash === visitorHash);
+      if (!visitor) {
+        visitor = {
+          id: newId(), visitorHash, ip: req.haxSiteIp,
+          firstSeenAt: now, lastSeenAt: now, visitCount: 1,
+          userAgent, page, referrer
+        };
+        store.siteVisitors.unshift(visitor);
+      } else {
+        const previous = Date.parse(visitor.lastSeenAt || "");
+        if (!Number.isFinite(previous) || Date.now() - previous >= 30 * 60 * 1000) {
+          visitor.visitCount = Math.min(1000000, Number(visitor.visitCount || 0) + 1);
+        }
+        visitor.ip = req.haxSiteIp;
+        visitor.lastSeenAt = now;
+        visitor.userAgent = userAgent || visitor.userAgent;
+        visitor.page = page || visitor.page;
+        visitor.referrer = referrer || visitor.referrer;
+      }
+      store.siteVisitors = store.siteVisitors.slice(0, 10000);
+      return { blocked: false, visitorId: visitor.id, visitCount: visitor.visitCount };
+    });
+    if (result.blocked) {
+      return res.status(403).json({
+        blocked: true, reason: "site_ip_banned",
+        error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT."
+      });
+    }
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({ ok: true, visitorId: result.visitorId, visitCount: result.visitCount });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/admin/site/overview", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const store = await readStore();
+  const now = Date.now();
+  const todayStart = new Date(); todayStart.setUTCHours(0, 0, 0, 0);
+  const recent = store.siteVisitors.filter(item => Date.parse(item.lastSeenAt || "") >= now - 24 * 60 * 60 * 1000);
+  res.json({
+    uniqueVisitors: store.siteVisitors.length,
+    visits: store.siteVisitors.reduce((sum, item) => sum + Math.max(1, Number(item.visitCount || 1)), 0),
+    visitorsToday: store.siteVisitors.filter(item => Date.parse(item.lastSeenAt || "") >= todayStart.getTime()).length,
+    visitorsLast24Hours: recent.length,
+    bannedIps: store.siteBans.filter(item => item.active !== false).length,
+    lastVisitAt: store.siteVisitors.reduce((latest, item) => {
+      const stamp = Date.parse(item.lastSeenAt || "");
+      return Number.isFinite(stamp) && stamp > latest ? stamp : latest;
+    }, 0) || null
+  });
+});
+
+app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const store = await readStore();
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 30));
+  const search = String(req.query.search || "").trim().toLowerCase();
+  const visitors = store.siteVisitors
+    .filter(item => !search || String(item.ip || "").toLowerCase().includes(search) ||
+      String(item.userAgent || "").toLowerCase().includes(search))
+    .sort((a, b) => Date.parse(b.lastSeenAt || "") - Date.parse(a.lastSeenAt || ""))
+    .slice(0, limit)
+    .map(({ visitorHash, ...item }) => ({
+      ...item,
+      isBanned: store.siteBans.some(ban => ban.active !== false && ban.ip === item.ip)
+    }));
+  res.json({ visitors });
+});
+
+app.get("/api/admin/site/bans", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const store = await readStore();
+  const bans = store.siteBans
+    .filter(item => item.active !== false)
+    .sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || ""));
+  res.json({ bans });
+});
+
+app.post("/api/admin/site/bans", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const ip = String(req.body?.ip || "").trim();
+  const reason = String(req.body?.reason || "حظر إداري").replace(/[<>\\u0000-\\u001f]/g, "").trim().slice(0, 200);
+  if (!net.isIP(ip)) return res.status(400).json({ error: "أدخل عنوان IPv4 أو IPv6 صحيحاً." });
+  const result = await mutateStore(store => {
+    const existing = store.siteBans.find(item => item.active !== false && item.ip === ip);
+    if (existing) {
+      existing.reason = reason || existing.reason;
+      return { ban: existing, created: false };
+    }
+    const ban = {
+      id: newId(), ip, reason: reason || "حظر إداري",
+      active: true, createdAt: new Date().toISOString(),
+      actorId: String(req.auth.sub || "admin")
+    };
+    store.siteBans.unshift(ban);
+    store.siteBans = store.siteBans.slice(0, 5000);
+    return { ban, created: true };
+  });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub,
+    eventType: result.created ? "site_ip_banned" : "site_ip_ban_updated",
+    targetType: "ip", targetId: sha256(ip).slice(0, 16),
+    metadata: { reason: result.ban.reason }
+  });
+  res.status(result.created ? 201 : 200).json({ ok: true, ...result });
+});
+
+app.post("/api/admin/site/visitors/:id/ban", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const reason = String(req.body?.reason || "حظر زائر من الموقع").replace(/[<>\\u0000-\\u001f]/g, "").trim().slice(0, 200);
+  const visitor = (await readStore()).siteVisitors.find(item => item.id === req.params.id);
+  if (!visitor || !net.isIP(String(visitor.ip || ""))) return res.status(404).json({ error: "الزائر غير موجود." });
+  const result = await mutateStore(store => {
+    const existing = store.siteBans.find(item => item.active !== false && item.ip === visitor.ip);
+    if (existing) return { ban: existing, created: false };
+    const ban = {
+      id: newId(), ip: visitor.ip, reason: reason || "حظر زائر من الموقع",
+      active: true, createdAt: new Date().toISOString(),
+      actorId: String(req.auth.sub || "admin")
+    };
+    store.siteBans.unshift(ban);
+    return { ban, created: true };
+  });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub, eventType: "site_visitor_banned",
+    targetType: "ip", targetId: sha256(visitor.ip).slice(0, 16),
+    metadata: { reason: result.ban.reason }
+  });
+  res.status(result.created ? 201 : 200).json({ ok: true, ...result });
+});
+
+app.delete("/api/admin/site/bans/:id", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const result = await mutateStore(store => {
+    const ban = store.siteBans.find(item => item.id === req.params.id && item.active !== false);
+    if (!ban) return null;
+    ban.active = false;
+    ban.revokedAt = new Date().toISOString();
+    ban.revokedBy = String(req.auth.sub || "admin");
+    return { ip: ban.ip, reason: ban.reason };
+  });
+  if (!result) return res.status(404).json({ error: "الحظر غير موجود أو تم رفعه سابقاً." });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub, eventType: "site_ip_unbanned",
+    targetType: "ip", targetId: sha256(result.ip).slice(0, 16)
+  });
+  res.json({ ok: true, ip: result.ip, message: "تم رفع حظر عنوان IP." });
+});
+
 app.get("/api/admin/overview", requireAuth("admin"), async (_req, res) => {
   const store = await readStore();
   res.json({
@@ -795,7 +992,7 @@ app.patch("/api/admin/settings/maintenance", requireAuth("admin"), async (req, r
   res.json({ ok: true, maintenance });
 });
 
-app.get("/api/public/maintenance", async (_req, res) => {
+app.get("/api/public/maintenance", siteIpGate, async (_req, res) => {
   const store = await readStore();
   res.json({ maintenance: store.settings.maintenance });
 });
@@ -1379,7 +1576,7 @@ const verifyLimiter = rateLimit({
   message: { valid: false, reason: "too_many_requests" }
 });
 
-app.post("/api/check", verifyLimiter, async (req, res) => {
+app.post("/api/check", verifyLimiter, siteIpGate, async (req, res) => {
   const code = normalizeLicenseCode(req.body?.code);
   if (!isSupportedLicenseCode(code)) return res.json({ valid: false, reason: "invalid_format" });
   const store = await readStore();
@@ -1496,7 +1693,7 @@ app.get("/api/private/subscription/:token", async (req, res) => {
   });
 });
 
-app.post("/api/verify", verifyLimiter, async (req, res) => {
+app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
   const code = normalizeLicenseCode(req.body?.code);
   const deviceId = String(req.body?.device_id || "").trim();
   res.setHeader("Accept-CH", "Sec-CH-UA-Model, Sec-CH-UA-Platform");
