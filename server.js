@@ -446,7 +446,9 @@ function siteProxyGate(req, res, next) {
   }
   const ip = String(req.get("x-hax-client-ip") || "").trim();
   if (!net.isIP(ip)) return res.status(400).json({ error: "عنوان IP غير صالح." });
+  const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
   req.haxSiteIp = ip;
+  req.haxVisitorHash = /^[A-Za-z0-9_-]{16,128}$/.test(visitorId) ? sha256(visitorId) : null;
   next();
 }
 
@@ -456,7 +458,8 @@ async function siteIpGate(req, res, next) {
   return siteProxyGate(req, res, async () => {
     try {
       const store = await readStore();
-      const ban = store.siteBans.find(item => item.active !== false && item.ip === req.haxSiteIp);
+      const ban = store.siteBans.find(item => item.active !== false &&
+        (item.ip === req.haxSiteIp || (req.haxVisitorHash && item.visitorHash === req.haxVisitorHash)));
       if (ban) {
         return res.status(403).json({
           blocked: true, reason: "site_ip_banned",
@@ -776,7 +779,8 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
     const page = String(req.get("x-hax-page") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
     const referrer = String(req.get("referer") || "").slice(0, 300);
     const result = await mutateStore(store => {
-      const ban = store.siteBans.find(item => item.active !== false && item.ip === req.haxSiteIp);
+      const ban = store.siteBans.find(item => item.active !== false &&
+        (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
       if (ban) return { blocked: true };
       let visitor = store.siteVisitors.find(item => item.visitorHash === visitorHash);
       if (!visitor) {
@@ -823,7 +827,8 @@ app.get("/api/admin/site/overview", requireAuth("admin"), securityLimiter, async
     visits: store.siteVisitors.reduce((sum, item) => sum + Math.max(1, Number(item.visitCount || 1)), 0),
     visitorsToday: store.siteVisitors.filter(item => Date.parse(item.lastSeenAt || "") >= todayStart.getTime()).length,
     visitorsLast24Hours: recent.length,
-    bannedIps: store.siteBans.filter(item => item.active !== false).length,
+    bannedIps: store.siteBans.filter(item => item.active !== false && item.ip).length,
+    bannedVisitors: store.siteBans.filter(item => item.active !== false && item.visitorHash).length,
     lastVisitAt: store.siteVisitors.reduce((latest, item) => {
       const stamp = Date.parse(item.lastSeenAt || "");
       return Number.isFinite(stamp) && stamp > latest ? stamp : latest;
@@ -842,7 +847,8 @@ app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async
     .slice(0, limit)
     .map(({ visitorHash, ...item }) => ({
       ...item,
-      isBanned: store.siteBans.some(ban => ban.active !== false && ban.ip === item.ip)
+      isBanned: store.siteBans.some(ban => ban.active !== false &&
+        (ban.ip === item.ip || ban.visitorHash === visitorHash))
     }));
   res.json({ visitors });
 });
@@ -888,10 +894,18 @@ app.post("/api/admin/site/visitors/:id/ban", requireAuth("admin"), securityLimit
   const visitor = (await readStore()).siteVisitors.find(item => item.id === req.params.id);
   if (!visitor || !net.isIP(String(visitor.ip || ""))) return res.status(404).json({ error: "الزائر غير موجود." });
   const result = await mutateStore(store => {
-    const existing = store.siteBans.find(item => item.active !== false && item.ip === visitor.ip);
-    if (existing) return { ban: existing, created: false };
+    const existing = store.siteBans.find(item => item.active !== false &&
+      (item.ip === visitor.ip || item.visitorHash === visitor.visitorHash));
+    if (existing) {
+      existing.ip = visitor.ip;
+      existing.visitorHash = visitor.visitorHash;
+      existing.reason = reason || existing.reason;
+      existing.type = "visitor_and_ip";
+      return { ban: existing, created: false };
+    }
     const ban = {
-      id: newId(), ip: visitor.ip, reason: reason || "حظر زائر من الموقع",
+      id: newId(), type: "visitor_and_ip", ip: visitor.ip, visitorHash: visitor.visitorHash,
+      reason: reason || "حظر زائر من الموقع",
       active: true, createdAt: new Date().toISOString(),
       actorId: String(req.auth.sub || "admin")
     };
