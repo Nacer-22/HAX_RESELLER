@@ -1041,7 +1041,37 @@ app.get("/api/private/security/access", siteProxyGate, async (req, res, next) =>
   try {
     const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
     res.setHeader("Cache-Control", "no-store");
-    return res.json({ allowed: !blocked, blocked });
+    if (blocked) return res.status(403).json({ allowed: false, blocked: true });
+
+    if (req.haxVisitorHash) {
+      const now = new Date().toISOString();
+      const userAgent = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
+      const page = String(req.get("x-hax-site-path") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
+      const referrer = String(req.get("referer") || "").slice(0, 240);
+      await mutateStore(store => {
+        let visitor = store.siteVisitors.find(item => item.visitorHash === req.haxVisitorHash);
+        if (!visitor) {
+          visitor = {
+            id: newId(), visitorHash: req.haxVisitorHash, ip: req.haxSiteIp,
+            firstSeenAt: now, lastSeenAt: now, visitCount: 1,
+            userAgent, page, referrer
+          };
+          store.siteVisitors.unshift(visitor);
+        } else {
+          const previous = Date.parse(visitor.lastSeenAt || "");
+          if (!Number.isFinite(previous) || Date.now() - previous >= 30 * 60 * 1000) {
+            visitor.visitCount = Math.min(1000000, Number(visitor.visitCount || 0) + 1);
+          }
+          visitor.ip = req.haxSiteIp;
+          visitor.lastSeenAt = now;
+          visitor.userAgent = userAgent || visitor.userAgent;
+          visitor.page = page || visitor.page;
+          visitor.referrer = referrer || visitor.referrer;
+        }
+        store.siteVisitors = store.siteVisitors.slice(0, 10000);
+      });
+    }
+    return res.json({ allowed: true, blocked: false });
   } catch (error) { next(error); }
 });
 
