@@ -482,10 +482,7 @@ function classifySecurityRequest(req) {
   const clientType = scriptPattern.test(ua) ? "cli_or_automation" : "browser_or_unknown";
   if (!category && clientType === "cli_or_automation" &&
       (/^\/api\/auth\//.test(pathValue) || scannerPattern.test(pathValue))) {
-    category = "script_or_cli_access"; severity = "medium"; indicators.push("cli_automation_user_agent");
-  }
-  if (!category && /\/api\/auth\/(?:admin|reseller)\/login/.test(pathValue)) {
-    category = "authentication_attempt"; severity = "low"; indicators.push("authentication_endpoint");
+    category = "script_or_cli_access"; severity = "info"; indicators.push("cli_automation_user_agent");
   }
   if (!category) return null;
   const code = String(body.code || body.key || "").replace(/\s/g, "");
@@ -755,6 +752,11 @@ app.post("/api/auth/admin/login", authLimiter, async (req, res) => {
   if (!validUser || !validPass) {
     const suffix = String(username || "").replace(/[^A-Za-z0-9]/g, "").slice(-4);
     await recordSecurityEvent({ actorRole: "anonymous", eventType: "admin_login_failed", targetType: "system", metadata: { reason: "invalid_credentials", ip: req.haxClientIp || requestClientIp(req), attemptedUsername: username.slice(0, 80), usernameSuffix: suffix } });
+    recordSecurityAttack(req, {
+      category: "admin_login_failed", severity: "low", indicators: ["invalid_admin_credentials"],
+      clientType: /(?:curl|wget|python-requests|go-http-client|termux)/i.test(String(req.get("user-agent") || "")) ? "cli_or_automation" : "browser_or_unknown",
+      keySuffix: "", keyFingerprint: "", username: username.slice(0, 80)
+    }, 401, "HAX_RESELLER").catch(() => {});
     return res.status(401).json({ error: "بيانات الدخول غير صحيحة." });
   }
   await recordSecurityEvent({ actorRole: "admin", actorId: "admin", eventType: "admin_login_success", targetType: "system" });
@@ -764,14 +766,25 @@ app.post("/api/auth/admin/login", authLimiter, async (req, res) => {
 app.post("/api/auth/reseller/login", authLimiter, async (req, res) => {
   const code = String(req.body?.code || "").trim().toUpperCase();
   if (code.length < 8 || code.length > 80) {
-    await recordSecurityEvent({ actorRole: "anonymous", eventType: "reseller_login_failed", targetType: "system", metadata: { reason: "invalid_code_format" } });
+    await recordSecurityEvent({ actorRole: "anonymous", eventType: "reseller_login_failed", targetType: "system", metadata: { reason: "invalid_code_format", ip: req.haxClientIp || requestClientIp(req) } });
+    const submitted = String(req.body?.code || "");
+    recordSecurityAttack(req, {
+      category: "reseller_login_failed", severity: "low", indicators: ["invalid_reseller_code_format"],
+      clientType: "browser_or_unknown", keySuffix: submitted.replace(/[^A-Za-z0-9]/g, "").slice(-4),
+      keyFingerprint: submitted ? sha256(submitted).slice(0, 20) : "", username: ""
+    }, 401, "HAX_RESELLER").catch(() => {});
     return res.status(401).json({ error: "رمز الموزع غير صحيح." });
   }
   const store = await readStore();
   if (store.settings.maintenance.reseller) return res.status(503).json({ error: "لوحة الموزعين تحت الصيانة حالياً." });
   const reseller = store.resellers.find(item => item.codeHash === sha256(code));
   if (!reseller) {
-    await recordSecurityEvent({ actorRole: "anonymous", eventType: "reseller_login_failed", targetType: "system", metadata: { reason: "unknown_reseller_code" } });
+    await recordSecurityEvent({ actorRole: "anonymous", eventType: "reseller_login_failed", targetType: "system", metadata: { reason: "unknown_reseller_code", ip: req.haxClientIp || requestClientIp(req) } });
+    recordSecurityAttack(req, {
+      category: "reseller_login_failed", severity: "low", indicators: ["unknown_reseller_code"],
+      clientType: "browser_or_unknown", keySuffix: code.replace(/[^A-Za-z0-9]/g, "").slice(-4),
+      keyFingerprint: sha256(code).slice(0, 20), username: ""
+    }, 401, "HAX_RESELLER").catch(() => {});
     return res.status(401).json({ error: "رمز الموزع غير صحيح." });
   }
   await recordSecurityEvent({ actorRole: "reseller", actorId: reseller.id, eventType: "reseller_login_success", targetType: "reseller", targetId: reseller.id });
