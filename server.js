@@ -451,6 +451,8 @@ function siteProxyGate(req, res, next) {
 }
 
 async function siteIpGate(req, res, next) {
+  // Preserve normal site operation until the matching private PHP config is installed.
+  if (!HAX_SITE_PROXY_SECRET) return next();
   return siteProxyGate(req, res, async () => {
     try {
       const store = await readStore();
