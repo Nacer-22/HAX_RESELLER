@@ -3,6 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
+const fs = require("node:fs");
 const {
   MAX_AUDIT_LOGS, parseBackupKey, sanitizeAuditMetadata, appendAuditLog,
   encryptBackup, decryptBackup, unlinkKey
@@ -37,6 +38,14 @@ test("backup encryption round-trips JSON and rejects tampering", () => {
   const tampered = Buffer.from(encrypted);
   tampered[tampered.length - 1] ^= 1;
   assert.throws(() => decryptBackup(tampered, key));
+});
+
+test("subscription backup passes the configured key into encryption", () => {
+  const source = fs.readFileSync(require.resolve("../server"), "utf8");
+  assert.match(
+    source,
+    /encryptBackup\(Buffer\.isBuffer\(content\) \? content : Buffer\.from\(content\),\s*key\)/
+  );
 });
 
 test("backup key is accepted only as exactly 64 hexadecimal characters", () => {
