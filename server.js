@@ -457,7 +457,7 @@ function requestClientIp(req) {
 
 function classifySecurityRequest(req) {
   const pathValue = String(req.get("x-hax-site-path") || req.originalUrl || req.path || "").slice(0, 1600);
-  const ua = String(req.get("user-agent") || "").slice(0, 240);
+  const ua = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
   const body = req.body && typeof req.body === "object" ? req.body : {};
   const searchable = (pathValue + " " + JSON.stringify(body).slice(0, 5000)).toLowerCase();
   const indicators = [];
@@ -538,7 +538,7 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
       method: String(req.method || "GET").slice(0, 12),
       route: String(req.get("x-hax-site-path") || req.originalUrl || req.path || "/").slice(0, 180),
       statusCode: Number(statusCode || 0),
-      userAgent: String(req.get("user-agent") || "").slice(0, 240),
+      userAgent: String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240),
       platform: String(req.get("sec-ch-ua-platform") || "").replace(/["<>]/g, "").slice(0, 60),
       deviceModel: String(req.get("sec-ch-ua-model") || "").replace(/["<>]/g, "").slice(0, 80),
       origin: String(req.get("origin") || "").slice(0, 180),
@@ -948,7 +948,7 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
     }
     const visitorHash = sha256(visitorId);
     const now = new Date().toISOString();
-    const userAgent = String(req.get("user-agent") || "").slice(0, 240);
+    const userAgent = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
     const page = String(req.get("x-hax-page") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
     const referrer = String(req.get("referer") || "").slice(0, 300);
     const result = await mutateStore(store => {
