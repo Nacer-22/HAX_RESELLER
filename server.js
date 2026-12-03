@@ -540,7 +540,8 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
       statusCode: Number(statusCode || 0),
       userAgent: String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240),
       platform: String(req.get("sec-ch-ua-platform") || "").replace(/["<>]/g, "").slice(0, 60),
-      deviceModel: String(req.get("sec-ch-ua-model") || "").replace(/["<>]/g, "").slice(0, 80),
+      deviceModel: String(req.get("x-hax-client-model") || req.get("sec-ch-ua-model") || inferDeviceFromUserAgent(req.get("x-hax-client-ua") || req.get("user-agent"))).replace(/["<>]/g, "").slice(0, 80),
+      platform: String(req.get("x-hax-client-platform") || req.get("sec-ch-ua-platform") || ((req.get("x-hax-client-ua") || req.get("user-agent") || "").match(/Android|Windows|iPhone|iPad|Mac OS|Linux/i) || ["غير معروف"])[0]).replace(/["<>]/g, "").slice(0, 60),
       origin: String(req.get("origin") || "").slice(0, 180),
       referrer: String(req.get("referer") || "").slice(0, 240),
       clientType: detection.clientType, keySuffix: detection.keySuffix || "",
@@ -690,6 +691,14 @@ function securityRequestAudit(req, res, next) {
           notify: reason === "key_locked_another_device" || reason === "subscription_distribution_banned",
           alertOnRepeated: reason !== "key_locked_another_device" && reason !== "subscription_distribution_banned"
         }).catch(() => {});
+        const rawCode = String(req.body?.code || "").replace(/\\s/g, "");
+        recordSecurityAttack(req, {
+          category: "invalid_key_attempt", severity: "low",
+          indicators: [reason], clientType: "browser_or_unknown",
+          keySuffix: suffix.toUpperCase(),
+          keyFingerprint: rawCode ? sha256(rawCode).slice(0, 20) : "",
+          username: ""
+        }, res.statusCode, "Nacer_Website").catch(() => {});
       }
     }
   });
