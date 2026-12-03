@@ -77,7 +77,8 @@ const websiteOrigins = [
   "https://haxnonroot.rf.gd",
   "https://www.haxnonroot.rf.gd",
   "https://nacer-22.github.io",
-  "https://haxreseller-production.up.railway.app"
+  "https://haxreseller-production.up.railway.app",
+  "https://haxpassword-production.up.railway.app"
 ];
 const trustedOrigins = new Set([...allowedOrigins, ...websiteOrigins].map(normalizeOrigin).filter(Boolean));
 
