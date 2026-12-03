@@ -1218,6 +1218,29 @@ async function start() {
   await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
   try { await fs.access(DATA_FILE); }
   catch { await writeStore(emptyStore()); }
+
+  // One-time-on-start compatibility migration: enforce one activation per key.
+  // Keep the oldest registered device; removed activations' opaque URLs become decoys.
+  const migration = await mutateStore(store => {
+    for (const key of store.keys) key.devices = 1;
+    const seenKeys = new Set();
+    const ordered = store.activations.slice().sort((a, b) => {
+      const aTime = Date.parse(a.activatedAt || "") || 0;
+      const bTime = Date.parse(b.activatedAt || "") || 0;
+      return aTime - bTime;
+    });
+    const before = ordered.length;
+    store.activations = ordered.filter(activation => {
+      if (seenKeys.has(activation.keyId)) return false;
+      seenKeys.add(activation.keyId);
+      return true;
+    });
+    return { revokedLegacyDeviceLinks: before - store.activations.length };
+  });
+  if (migration.revokedLegacyDeviceLinks) {
+    console.warn("Single-device migration revoked " + migration.revokedLegacyDeviceLinks + " additional activation(s).");
+  }
+
   app.listen(PORT, () => console.log("HAX_RESELLER listening on port " + PORT));
 }
 start().catch(error => { console.error("Startup failed:", error); process.exit(1); });
