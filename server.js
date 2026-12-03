@@ -92,6 +92,8 @@ const apiLimiter = rateLimit({
   limit: 300,
   standardHeaders: "draft-7",
   legacyHeaders: false,
+  // Keep the subscription's secret-protected endpoint out of this shared-IP limiter:
+  // all proxy requests originate from Railway's egress and would throttle every customer.
   skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/"),
   message: { error: "طلبات كثيرة من هذا الاتصال. حاول بعد قليل." }
 });
@@ -831,10 +833,9 @@ app.post("/api/admin/keys", requireAuth("admin"), async (req, res) => {
   const durationMs = Number(req.body?.durationMs);
   const durationInfo = getDurationInfo(durationMs);
   const quantity = Number(req.body?.quantity);
-  const devices = Number(req.body?.devices);
+  const devices = 1; // HAX keys are always locked to one registered device.
   if (!durationInfo) return res.status(400).json({ error: "المدة يجب أن تكون من ثانية واحدة إلى 365 يوماً." });
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) return res.status(400).json({ error: "الكمية يجب أن تكون بين 1 و50." });
-  if (![1, 2, 3, 5].includes(devices)) return res.status(400).json({ error: "عدد الأجهزة غير صالح." });
   const created = await mutateStore(store => {
     const now = Date.now();
     const keys = Array.from({ length: quantity }, () => {
@@ -855,16 +856,12 @@ app.post("/api/admin/keys", requireAuth("admin"), async (req, res) => {
 app.patch("/api/admin/keys/:id", requireAuth("admin"), async (req, res) => {
   const { isActive, expiresAt, devices } = req.body || {};
   if (isActive !== undefined && typeof isActive !== "boolean") return res.status(400).json({ error: "حالة المفتاح غير صالحة." });
-  if (devices !== undefined && ![1, 2, 3, 5].includes(Number(devices))) return res.status(400).json({ error: "عدد الأجهزة غير صالح." });
+  if (devices !== undefined && Number(devices) !== 1) return res.status(400).json({ error: "مفاتيح HAX تسمح بجهاز واحد فقط." });
   if (expiresAt !== undefined && !Number.isFinite(Date.parse(expiresAt))) return res.status(400).json({ error: "تاريخ الانتهاء غير صالح." });
   const updated = await mutateStore(store => {
     const key = store.keys.find(item => item.id === req.params.id);
     if (!key) return null;
-    if (devices !== undefined) {
-      const used = store.activations.filter(item => item.keyId === key.id).length;
-      if (Number(devices) < used) return { conflict: true };
-      key.devices = Number(devices);
-    }
+    if (devices !== undefined) key.devices = 1;
     if (isActive !== undefined) key.isActive = isActive;
     if (expiresAt !== undefined) key.expiresAt = new Date(expiresAt).toISOString();
     return key;
@@ -876,9 +873,19 @@ app.patch("/api/admin/keys/:id", requireAuth("admin"), async (req, res) => {
 
 app.post("/api/admin/keys/:id/reset", requireAuth("admin"), async (req, res) => {
   const result = await mutateStore(store => {
-    if (!store.keys.some(item => item.id === req.params.id)) return null;
+    const key = store.keys.find(item => item.id === req.params.id);
+    if (!key) return null;
     const before = store.activations.length;
     store.activations = store.activations.filter(item => item.keyId !== req.params.id);
+    key.devices = 1;
+    // Reset revokes every previously issued subscription URL. Clear only the
+    // distribution lock; preserve an independent manual admin disable state.
+    if (key.banReason === "subscription_distribution") {
+      key.isActive = true;
+      delete key.banReason;
+      delete key.bannedAt;
+      delete key.distributionAttempt;
+    }
     return before - store.activations.length;
   });
   if (result === null) return res.status(404).json({ error: "المفتاح غير موجود." });
@@ -926,10 +933,9 @@ app.post("/api/reseller/keys", requireAuth("reseller"), async (req, res) => {
   const durationMs = Number(req.body?.durationMs);
   const durationInfo = getDurationInfo(durationMs);
   const quantity = Number(req.body?.quantity);
-  const devices = Number(req.body?.devices);
+  const devices = 1; // Reseller-created keys are also single-device.
   if (!durationInfo) return res.status(400).json({ error: "المدة يجب أن تكون من ثانية واحدة إلى 365 يوماً." });
   if (!Number.isInteger(quantity) || quantity < 1 || quantity > 10) return res.status(400).json({ error: "الكمية يجب أن تكون بين 1 و10." });
-  if (![1, 2, 3, 5].includes(devices)) return res.status(400).json({ error: "عدد الأجهزة غير صالح." });
   const result = await mutateStore(store => {
     const reseller = store.resellers.find(item => item.id === req.reseller.id);
     if (!reseller) return { error: "الحساب غير موجود.", status: 404 };
@@ -995,9 +1001,10 @@ app.post("/api/check", verifyLimiter, async (req, res) => {
   if (store.settings.maintenance.client) return res.json({ valid: false, reason: "maintenance" });
   const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
   if (!key) return res.json({ valid: false, reason: "code_not_found" });
+  if (key.banReason === "subscription_distribution") return res.json({ valid: false, reason: "subscription_distribution_banned" });
   if (key.isActive === false) return res.json({ valid: false, reason: "code_disabled" });
   if (key.expiresAt && new Date(key.expiresAt).getTime() <= Date.now()) return res.json({ valid: false, reason: "code_expired" });
-  return res.json({ valid: true, expires_at: key.expiresAt || null, started: Boolean(key.expiresAt), created_at: key.createdAt, max_devices: key.devices, code: key.code });
+  return res.json({ valid: true, expires_at: key.expiresAt || null, started: Boolean(key.expiresAt), created_at: key.createdAt, max_devices: key.devices });
 });
 
 function inferDeviceFromUserAgent(userAgent) {
@@ -1034,34 +1041,59 @@ app.get("/api/private/subscription/:token", async (req, res) => {
   const token = String(req.params.token || "");
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return res.status(404).type("text/plain").send("Not found");
 
-  const store = await readStore();
-  const activation = store.activations.find(item => item.subscriptionTokenHash === sha256(token));
-  if (!activation) {
-    return res.status(410).json({ ok: false, expired: true });
+  const fingerprint = String(req.get("x-hax-client-fingerprint") || "").trim().toLowerCase();
+  if (fingerprint && !/^[a-f0-9]{64}$/.test(fingerprint)) {
+    return res.status(404).type("text/plain").send("Not found");
   }
-  const key = store.keys.find(item => item.id === activation.keyId);
-  const expiry = key && Date.parse(key.expiresAt || "");
-  const filenameForKey = key
-    ? (SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
+
+  const decision = await mutateStore(store => {
+    const activation = store.activations.find(item => item.subscriptionTokenHash === sha256(token));
+    if (!activation) return { status: "not_found" };
+    const key = store.keys.find(item => item.id === activation.keyId);
+    if (!key) return { status: "not_found" };
+    if (key.banReason === "subscription_distribution") return { status: "distribution_banned" };
+    if (key.isActive === false || !key.expiresAt || Date.parse(key.expiresAt) <= Date.now()) {
+      return { status: "expired" };
+    }
+    if (store.settings.maintenance.client) return { status: "maintenance" };
+
+    // Best-effort Happ-client binding: first real Happ fetch pins this opaque URL
+    // to a network/client fingerprint. A different fingerprint revokes the key.
+    if (fingerprint) {
+      if (!activation.subscriptionClientFingerprint) {
+        activation.subscriptionClientFingerprint = fingerprint;
+        activation.subscriptionClientBoundAt = new Date().toISOString();
+      } else if (activation.subscriptionClientFingerprint !== fingerprint) {
+        key.isActive = false;
+        key.banReason = "subscription_distribution";
+        key.bannedAt = new Date().toISOString();
+        key.distributionAttempt = {
+          source: "subscription_url_fingerprint_mismatch",
+          attemptedAt: key.bannedAt
+        };
+        return { status: "distribution_banned" };
+      }
+    }
+
+    const filename = SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
       ? key.subscriptionFile
-      : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json"))
-    : null;
-  if (!key || key.isActive === false || !Number.isFinite(expiry) || expiry <= Date.now()) {
-    return res.status(410).json({
-      ok: false,
-      expired: true,
-      filename: filenameForKey,
-      key_code: key ? key.code : null,
-      expires_at: key ? key.expiresAt : null
-    });
+      : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json");
+    const keySuffix = String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase();
+    return { status: "active", filename, expires_at: key.expiresAt, key_suffix: keySuffix };
+  });
+
+  if (decision.status === "not_found") return res.status(404).json({ ok: false, not_found: true });
+  if (decision.status === "distribution_banned") {
+    return res.status(423).json({ ok: false, banned: true, reason: "subscription_distribution" });
   }
-  if (store.settings.maintenance.client) {
-    return res.status(503).type("text/plain").send("Le service est temporairement indisponible.");
-  }
-  const filename = SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
-    ? key.subscriptionFile
-    : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json");
-  return res.json({ ok: true, filename, expires_at: key.expiresAt, key_code: key.code });
+  if (decision.status === "expired") return res.status(410).json({ ok: false, expired: true });
+  if (decision.status === "maintenance") return res.status(503).type("text/plain").send("Le service est temporairement indisponible.");
+  return res.json({
+    ok: true,
+    filename: decision.filename,
+    expires_at: decision.expires_at,
+    key_suffix: decision.key_suffix
+  });
 });
 
 app.post("/api/verify", verifyLimiter, async (req, res) => {
@@ -1083,6 +1115,7 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
     if (store.settings.maintenance.client) return { valid: false, reason: "maintenance" };
     const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
     if (!key) return { valid: false, reason: "code_not_found" };
+    if (key.banReason === "subscription_distribution") return { valid: false, reason: "subscription_distribution_banned" };
     if (key.isActive === false) return { valid: false, reason: "code_disabled" };
     if (key.expiresAt && new Date(key.expiresAt).getTime() <= Date.now()) return { valid: false, reason: "code_expired" };
 
@@ -1093,8 +1126,20 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
       if (deviceModel !== "الموديل غير متاح") activation.deviceModel = deviceModel;
       if (devicePlatform) activation.devicePlatform = devicePlatform;
     } else {
-      const used = store.activations.filter(item => item.keyId === key.id).length;
-      if (used >= Number(key.devices || 1)) return { valid: false, reason: "max_devices_reached" };
+      const alreadyBound = store.activations.find(item => item.keyId === key.id);
+      if (alreadyBound) {
+        // A second device attempting the same key is treated as subscription distribution.
+        key.isActive = false;
+        key.banReason = "subscription_distribution";
+        key.bannedAt = new Date().toISOString();
+        key.distributionAttempt = {
+          deviceHash: sha256(deviceId),
+          deviceModel,
+          devicePlatform,
+          attemptedAt: key.bannedAt
+        };
+        return { valid: false, reason: "key_locked_another_device" };
+      }
       activation = {
         id: newId(), keyId: key.id, deviceId, deviceModel, devicePlatform,
         activatedAt: new Date().toISOString()
@@ -1173,6 +1218,29 @@ async function start() {
   await fs.mkdir(path.dirname(DATA_FILE), { recursive: true });
   try { await fs.access(DATA_FILE); }
   catch { await writeStore(emptyStore()); }
+
+  // One-time-on-start compatibility migration: enforce one activation per key.
+  // Keep the oldest registered device; removed activations' opaque URLs become decoys.
+  const migration = await mutateStore(store => {
+    for (const key of store.keys) key.devices = 1;
+    const seenKeys = new Set();
+    const ordered = store.activations.slice().sort((a, b) => {
+      const aTime = Date.parse(a.activatedAt || "") || 0;
+      const bTime = Date.parse(b.activatedAt || "") || 0;
+      return aTime - bTime;
+    });
+    const before = ordered.length;
+    store.activations = ordered.filter(activation => {
+      if (seenKeys.has(activation.keyId)) return false;
+      seenKeys.add(activation.keyId);
+      return true;
+    });
+    return { revokedLegacyDeviceLinks: before - store.activations.length };
+  });
+  if (migration.revokedLegacyDeviceLinks) {
+    console.warn("Single-device migration revoked " + migration.revokedLegacyDeviceLinks + " additional activation(s).");
+  }
+
   app.listen(PORT, () => console.log("HAX_RESELLER listening on port " + PORT));
 }
 start().catch(error => { console.error("Startup failed:", error); process.exit(1); });
