@@ -1,0 +1,64 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const {
+  MAX_AUDIT_LOGS, parseBackupKey, sanitizeAuditMetadata, appendAuditLog,
+  encryptBackup, decryptBackup, unlinkKey
+} = require("../security-utils");
+
+test("audit metadata only preserves the allowlisted safe fields", () => {
+  const metadata = sanitizeAuditMetadata({
+    keySuffix: "Nacer-ABCD", reason: "key_locked_another_device",
+    password: "must-not-appear", token: "secret", happUrl: "happ://private",
+    rawHwid: "private-hwid", route: "/api/admin/keys/:id"
+  });
+  assert.deepEqual(metadata, {
+    keySuffix: "ABCD", reason: "key_locked_another_device", route: "/api/admin/keys/:id"
+  });
+});
+
+test("audit log is capped at 10,000 records", () => {
+  const store = { auditLogs: [] };
+  for (let i = 0; i < MAX_AUDIT_LOGS + 5; i++) {
+    appendAuditLog(store, { eventType: "test_event", metadata: { count: i } });
+  }
+  assert.equal(store.auditLogs.length, MAX_AUDIT_LOGS);
+  assert.equal(store.auditLogs[0].metadata.count, 5);
+  assert.equal(store.auditLogs.at(-1).metadata.count, MAX_AUDIT_LOGS + 4);
+});
+
+test("backup encryption round-trips JSON and rejects tampering", () => {
+  const key = crypto.randomBytes(32);
+  const source = Buffer.from(JSON.stringify({ keys: [{ id: "x" }], ok: true }));
+  const encrypted = encryptBackup(source, key);
+  assert.deepEqual(decryptBackup(encrypted, key), source);
+  const tampered = Buffer.from(encrypted);
+  tampered[tampered.length - 1] ^= 1;
+  assert.throws(() => decryptBackup(tampered, key));
+});
+
+test("backup key is accepted only as exactly 64 hexadecimal characters", () => {
+  assert.equal(parseBackupKey("x".repeat(64)), null);
+  assert.equal(parseBackupKey("a".repeat(63)), null);
+  assert.equal(parseBackupKey("a".repeat(64)).length, 32);
+});
+
+test("unlink removes binding and only clears distribution ban, preserving manual disable", () => {
+  const store = {
+    keys: [
+      { id: "banned", isActive: false, banReason: "subscription_distribution", devices: 1 },
+      { id: "manual", isActive: false, banReason: "manual_admin", devices: 1 }
+    ],
+    activations: [{ keyId: "banned" }, { keyId: "manual" }]
+  };
+  const one = unlinkKey(store, "banned");
+  assert.equal(one.removed, 1);
+  assert.equal(one.key.isActive, true);
+  assert.equal(one.key.banReason, undefined);
+  assert.equal(store.activations.length, 1);
+  const two = unlinkKey(store, "manual");
+  assert.equal(two.key.isActive, false);
+  assert.equal(two.key.banReason, "manual_admin");
+});
