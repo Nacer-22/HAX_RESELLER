@@ -306,14 +306,21 @@ const telegramConfigured = () =>
   Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_IDS.split(",").some(validTelegramChatId));
 
 async function recordSecurityEvent(event) {
-  const record = await mutateStore(store => appendAuditLog(store, event));
-  if (event && event.notify === true) sendTelegramSecurityAlert(record).catch(() => {});
-  return record;
+  const result = await mutateStore(store => {
+    const record = appendAuditLog(store, event);
+    const cutoff = Date.now() - 15 * 60 * 1000;
+    const repeatedInvalid = event?.alertOnRepeated === true &&
+      store.auditLogs.filter(item => item.eventType === "invalid_key_attempt" && Date.parse(item.at || "") >= cutoff).length >= 5;
+    return { record, shouldNotify: event?.notify === true || repeatedInvalid };
+  });
+  if (result.shouldNotify) sendTelegramSecurityAlert(result.record).catch(() => {});
+  return result.record;
 }
 
 async function sendTelegramSecurityAlert(record) {
   if (!telegramConfigured()) return false;
-  const cooldownKey = String(record.eventType || "event") + ":" + String(record.metadata?.keySuffix || "none");
+  const cooldownKey = String(record.eventType || "event") + ":" +
+    (record.eventType === "invalid_key_attempt" ? "aggregate" : String(record.metadata?.keySuffix || "none"));
   const now = Date.now();
   if (now - (telegramCooldowns.get(cooldownKey) || 0) < 5 * 60 * 1000) return false;
   telegramCooldowns.set(cooldownKey, now);
@@ -457,14 +464,15 @@ function securityRequestAudit(req, res, next) {
 
     if (req.path === "/api/verify" && responseBody && responseBody.valid === false) {
       const reason = String(responseBody.reason || "");
-      if (["key_locked_another_device", "subscription_distribution_banned", "code_not_found", "code_disabled"].includes(reason)) {
+      if (["key_locked_another_device", "subscription_distribution_banned", "code_not_found", "code_disabled", "invalid_format", "missing_params"].includes(reason)) {
         const suffix = String(req.body?.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4);
         const eventType = reason === "key_locked_another_device" ? "key_locked_another_device" :
           (reason === "subscription_distribution_banned" ? "subscription_distribution_banned" : "invalid_key_attempt");
         recordSecurityEvent({
           actorRole: "client", eventType, targetType: "key",
           metadata: { keySuffix: suffix, reason },
-          notify: reason === "key_locked_another_device" || reason === "subscription_distribution_banned"
+          notify: reason === "key_locked_another_device" || reason === "subscription_distribution_banned",
+          alertOnRepeated: reason !== "key_locked_another_device" && reason !== "subscription_distribution_banned"
         }).catch(() => {});
       }
     }
@@ -600,6 +608,8 @@ app.get("/api/admin/security/devices", requireAuth("admin"), securityLimiter, as
       activatedAt: activation ? activation.activatedAt : null,
       happHwidBound: Boolean(activation && activation.subscriptionHwidHash),
       happHwidBoundAt: activation ? activation.subscriptionHwidBoundAt || null : null,
+      lastSeenAt: activation ? activation.lastSeenAt || null : null,
+      lastHappSeenAt: activation ? activation.lastHappSeenAt || null : null,
       distributionAttemptAt: key.distributionAttempt?.attemptedAt || key.bannedAt || null,
       distributionBanned: key.banReason === "subscription_distribution"
     };
@@ -1453,6 +1463,7 @@ app.get("/api/private/subscription/:token", async (req, res) => {
       return { status: "distribution_banned", auditEvent: "happ_hwid_mismatch", keyId: key.id, keySuffix };
     }
 
+    activation.lastHappSeenAt = new Date().toISOString();
     const filename = SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
       ? key.subscriptionFile
       : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json");
@@ -1531,6 +1542,7 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
       wasNewActivation = true;
     }
 
+    activation.lastSeenAt = new Date().toISOString();
     if (!key.expiresAt) key.expiresAt = new Date(Date.now() + Number(key.durationMs || 0)).toISOString();
     if (Date.parse(key.expiresAt) <= Date.now()) return { valid: false, reason: "code_expired" };
 
