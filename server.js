@@ -599,6 +599,19 @@ async function isClientBlocked(ip, visitorHash = null) {
 
 app.use(async (req, res, next) => {
   try {
+    // Authenticated HAPP gateway requests are server-to-server traffic, not
+    // public website visitors. Do not let a public IP/visitor ban return 403
+    // for this route. The route itself still validates the internal secret,
+    // token, device HWID hash, activation and expiry before serving anything.
+    if (
+      req.path.startsWith("/api/private/subscription/") &&
+      suppliedSubscriptionSecretMatches(req.get("x-hax-subscription-secret"))
+    ) {
+      req.haxClientIp = "";
+      req.haxVisitorHash = null;
+      return next();
+    }
+
     req.haxClientIp = requestClientIp(req);
     const visitorId = siteProxySecretMatches(req.get("x-hax-proxy-secret"))
       ? String(req.get("x-hax-visitor-id") || "").trim() : "";
