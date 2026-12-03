@@ -828,20 +828,8 @@ async function getGithubSubscriptionConfig() {
     error.code = "GITHUB_CONFIG_READ_FAILED";
     throw error;
   }
-  const currentContent = Buffer.from(data.content.replace(/\s/g, ""), "base64").toString("utf8");
-  return { sha: data.sha, content: currentContent, size: Buffer.byteLength(currentContent, "utf8") };
-}
-
-function validateSubscriptionConfigJson(raw) {
-  if (typeof raw !== "string" || !raw.trim()) throw new Error("أرسل ملف JSON غير فارغ.");
-  const size = Buffer.byteLength(raw, "utf8");
-  if (size > SUBSCRIPTION_CONFIG_MAX_BYTES) throw new Error("حجم الملف يتجاوز 4 ميغابايت.");
-  let parsed;
-  try { parsed = JSON.parse(raw.replace(/^\uFEFF/, "")); }
-  catch { throw new Error("الملف ليس JSON صالحاً. لم يتم تغيير الملف الأصلي."); }
-  // Accept any valid JSON value and structure. The destination remains 7WAY.json,
-  // so non-JSON/binary uploads are intentionally rejected to avoid corrupting subscriptions.
-  return { parsed, size, profiles: Array.isArray(parsed) ? parsed.length : (parsed && typeof parsed === "object" ? 1 : 0) };
+  const currentContent = Buffer.from(data.content.replace(/\s/g, ""), "base64");
+  return { sha: data.sha, content: currentContent, size: currentContent.length };
 }
 
 async function saveEncryptedSubscriptionConfigBackup(content) {
@@ -853,12 +841,12 @@ async function saveEncryptedSubscriptionConfigBackup(content) {
   }
   await fs.mkdir(SUBSCRIPTION_CONFIG_BACKUP_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[^0-9TZ-]/g, "-");
-  const id = "hax-7way-backup-" + stamp + "-" + crypto.randomBytes(4).toString("hex") + ".json.gz.enc";
-  const encrypted = encryptBackup(Buffer.from(content, "utf8"), key);
+  const id = "hax-7way-backup-" + stamp + "-" + crypto.randomBytes(4).toString("hex") + ".bin.gz.enc";
+  const encrypted = encryptBackup(Buffer.isBuffer(content) ? content : Buffer.from(content));
   const file = path.join(SUBSCRIPTION_CONFIG_BACKUP_DIR, id);
   await fs.writeFile(file, encrypted, { flag: "wx", mode: 0o600 });
   const names = (await fs.readdir(SUBSCRIPTION_CONFIG_BACKUP_DIR))
-    .filter(name => /^hax-7way-backup-[A-Za-z0-9_.-]+\.json\.gz\.enc$/.test(name))
+    .filter(name => /^hax-7way-backup-[A-Za-z0-9_.-]+\.(?:json|bin)\.gz\.enc$/.test(name))
     .sort()
     .reverse();
   for (const old of names.slice(10)) {
@@ -882,16 +870,28 @@ app.get("/api/admin/subscription-config/status", requireAuth("admin"), securityL
 });
 
 app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
-  express.text({ type: "text/plain", limit: "4mb" }),
+  express.raw({ type: "application/octet-stream", limit: SUBSCRIPTION_CONFIG_MAX_BYTES }),
   async (req, res) => {
     try {
-      const raw = typeof req.body === "string" ? req.body : "";
-      const validation = validateSubscriptionConfigJson(raw);
-      const current = await getGithubSubscriptionConfig();
+      const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!raw.length) return res.status(400).json({ error: "الملف فارغ." });
+      if (raw.length > SUBSCRIPTION_CONFIG_MAX_BYTES) {
+        return res.status(413).json({ error: "حجم الملف يتجاوز 4 ميغابايت." });
+      }
 
-      // Save an encrypted copy before replacing the live GitHub file.
+      // Fetch the current blob SHA and create an encrypted rollback copy before writing.
+      const current = await getGithubSubscriptionConfig();
       const backupId = await saveEncryptedSubscriptionConfigBackup(current.content);
-      const normalizedContent = JSON.stringify(validation.parsed, null, 2) + "\n";
+
+      const decodeHeader = (value, fallback) => {
+        try { return decodeURIComponent(String(value || "")) || fallback; }
+        catch { return fallback; }
+      };
+      const originalFilename = decodeHeader(req.get("x-hax-original-filename"), "uploaded-file.bin")
+        .replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 160);
+      const originalMimeType = decodeHeader(req.get("x-hax-original-mime-type"), "application/octet-stream")
+        .replace(/[\u0000-\u001f]/g, "").slice(0, 120);
+
       const encodedPath = SUBSCRIPTION_CONFIG_GITHUB_PATH.split("/").map(encodeURIComponent).join("/");
       const url = "https://api.github.com/repos/" + SUBSCRIPTION_CONFIG_GITHUB_REPO +
         "/contents/" + encodedPath;
@@ -905,8 +905,8 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
           "User-Agent": "HAX-NON-ROOT-subscription-config"
         },
         body: JSON.stringify({
-          message: "Update 7WAY.json through HAX Telegram admin",
-          content: Buffer.from(normalizedContent, "utf8").toString("base64"),
+          message: "Replace 7WAY.json content through HAX Telegram admin",
+          content: raw.toString("base64"),
           sha: current.sha,
           branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH
         }),
@@ -914,8 +914,16 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
       });
       const githubResult = await githubResponse.json().catch(() => ({}));
       if (!githubResponse.ok || !githubResult.content?.sha) {
-        const error = new Error("تعذر حفظ الملف على GitHub (HTTP " + githubResponse.status + "). النسخة الاحتياطية محفوظة.");
-        error.code = "GITHUB_CONFIG_WRITE_FAILED";
+        let message = "تعذر حفظ الملف على GitHub (HTTP " + githubResponse.status + "). النسخة الاحتياطية محفوظة.";
+        if (githubResponse.status === 403) {
+          message = "رمز GITHUB_CONFIG_TOKEN لا يملك صلاحية الكتابة Contents: Read and write على المستودع Nacer-22/HAX_NON_ROOT.";
+        } else if (githubResponse.status === 409) {
+          message = "تغير الملف على GitHub أثناء الرفع. أعد المحاولة.";
+        } else if (githubResponse.status === 404) {
+          message = "تعذر العثور على المستودع أو الملف في GitHub. تحقق من صلاحيات الرمز واسم المستودع.";
+        }
+        const error = new Error(message);
+        error.code = githubResponse.status === 403 ? "GITHUB_CONFIG_WRITE_FORBIDDEN" : "GITHUB_CONFIG_WRITE_FAILED";
         throw error;
       }
 
@@ -925,23 +933,25 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
         eventType: "subscription_config_replaced",
         targetType: "settings",
         targetId: "7WAY.json",
-        metadata: { sizeBytes: Buffer.byteLength(normalizedContent, "utf8"), count: validation.profiles, source: "telegram_bot" }
+        metadata: { sizeBytes: raw.length, source: "telegram_bot" }
       });
       res.setHeader("Cache-Control", "no-store");
       return res.json({
         ok: true,
-        message: "تم استبدال 7WAY.json بنجاح.",
+        message: "تم استبدال محتوى 7WAY.json بنجاح.",
         repository: SUBSCRIPTION_CONFIG_GITHUB_REPO,
         path: SUBSCRIPTION_CONFIG_GITHUB_PATH,
         branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH,
-        sizeBytes: Buffer.byteLength(normalizedContent, "utf8"),
-        profiles: validation.profiles,
+        originalFilename,
+        originalMimeType,
+        sizeBytes: raw.length,
         backupId,
         commitSha
       });
     } catch (error) {
-      const status = /JSON|inbounds|outbounds|حجم ملف|إعداد/.test(error.message) ? 400 : 503;
-      return res.status(status).json({ error: error.message || "تعذر استبدال ملف الاشتراك." });
+      const status = error.code === "GITHUB_CONFIG_WRITE_FORBIDDEN" ? 403 :
+        error.statusCode === 413 ? 413 : (error.message === "الملف فارغ." ? 400 : 503);
+      return res.status(status).json({ error: error.message || "تعذر استبدال محتوى الملف." });
     }
   }
 );
