@@ -508,7 +508,11 @@ async function sendAttackTelegramAlert(record) {
     "IP: " + String(record.ip || "غير معروف"),
     "الطلب: " + String(record.method || "GET") + " " + String(record.route || "/").slice(0, 100),
     "الجهاز/المتصفح: " + String(record.userAgent || "غير معروف").slice(0, 130),
-    "المفتاح: " + (record.keySuffix ? "••••" + record.keySuffix : "لم يُرسل مفتاح"),
+    "النظام: " + String(record.platform || "غير معروف") + (record.deviceModel ? " · " + String(record.deviceModel) : ""),
+    "الاسم المدخل: " + String(record.attemptedUsername || "—"),
+    "المفتاح: " + (record.keySuffix ? "••••" + record.keySuffix + (record.keyFingerprint ? " · بصمة " + record.keyFingerprint : "") : "لم يُرسل مفتاح"),
+    "المصدر: " + String(record.origin || "غير متاح"),
+    "الحالة: HTTP " + String(record.statusCode || 0),
     "الوقت: " + String(record.at || new Date().toISOString()),
     record.autoBanned ? "⛔ تم الحظر تلقائياً لمدة 24 ساعة." : "تم تسجيل المحاولة للمراجعة."
   ].join(String.fromCharCode(10));
@@ -1044,7 +1048,7 @@ app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async
     .slice(0, limit)
     .map(({ visitorHash, ...item }) => ({
       ...item,
-      isBanned: store.siteBans.some(ban => ban.active !== false &&
+      isBanned: store.siteBans.some(ban => isActiveSiteBan(ban) &&
         (ban.ip === item.ip || ban.visitorHash === visitorHash))
     }));
   res.json({ visitors });
@@ -1130,7 +1134,8 @@ app.post("/api/private/security/report", siteProxyGate, async (req, res, next) =
 
 app.get("/api/private/security/attacks", siteProxyGate, async (_req, res) => {
   const store = await readStore();
-  res.json({ attacks: store.securityAttacks.slice(0, 200), total: store.securityAttacks.length });
+  const attacks = store.securityAttacks.slice(0, 200).map(({ visitorHash, ...item }) => item);
+  res.json({ attacks, total: store.securityAttacks.length });
 });
 
 app.get("/api/private/security/bans", siteProxyGate, async (_req, res) => {
