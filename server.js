@@ -878,11 +878,14 @@ app.post("/api/admin/keys/:id/reset", requireAuth("admin"), async (req, res) => 
     const before = store.activations.length;
     store.activations = store.activations.filter(item => item.keyId !== req.params.id);
     key.devices = 1;
-    // Reset revokes every previously issued subscription URL and clears a distribution lock.
-    key.isActive = true;
-    delete key.banReason;
-    delete key.bannedAt;
-    delete key.distributionAttempt;
+    // Reset revokes every previously issued subscription URL. Clear only the
+    // distribution lock; preserve an independent manual admin disable state.
+    if (key.banReason === "subscription_distribution") {
+      key.isActive = true;
+      delete key.banReason;
+      delete key.bannedAt;
+      delete key.distributionAttempt;
+    }
     return before - store.activations.length;
   });
   if (result === null) return res.status(404).json({ error: "المفتاح غير موجود." });
@@ -1135,7 +1138,7 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
           devicePlatform,
           attemptedAt: key.bannedAt
         };
-        return { valid: false, reason: "subscription_distribution_banned" };
+        return { valid: false, reason: "key_locked_another_device" };
       }
       activation = {
         id: newId(), keyId: key.id, deviceId, deviceModel, devicePlatform,
