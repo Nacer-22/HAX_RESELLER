@@ -291,24 +291,32 @@ function requireAuth(role) {
 
 
 const backupEncryptionKey = () => parseBackupKey(process.env.BACKUP_ENCRYPTION_KEY);
+function validTelegramChatId(value) {
+  const s = String(value || "").trim();
+  const digits = s.startsWith("-") ? s.slice(1) : s;
+  return digits.length > 0 && Array.from(digits).every(ch => ch >= "0" && ch <= "9");
+}
+function isSafeBackupId(value) {
+  const id = String(value || "");
+  return path.basename(id) === id && id.endsWith(".json.gz.enc") &&
+    (id.startsWith("hax-daily-backup-") || id.startsWith("hax-manual-backup-") || id.startsWith("hax-pre-restore-backup-")) &&
+    Array.from(id).every(ch => /[A-Za-z0-9_.-]/.test(ch));
+}
 const telegramConfigured = () =>
-  Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_IDS.split(",").some(id => /^-?\\d+$/.test(id.trim())));
+  Boolean(TELEGRAM_BOT_TOKEN && TELEGRAM_CHAT_IDS.split(",").some(validTelegramChatId));
 
 async function recordSecurityEvent(event) {
   const record = await mutateStore(store => appendAuditLog(store, event));
-  if (event && event.notify === true) {
-    sendTelegramSecurityAlert(record).catch(() => {});
-  }
+  if (event && event.notify === true) sendTelegramSecurityAlert(record).catch(() => {});
   return record;
 }
 
 async function sendTelegramSecurityAlert(record) {
   if (!telegramConfigured()) return false;
-  const key = String(record.eventType || "event") + ":" + String(record.metadata?.keySuffix || "none");
+  const cooldownKey = String(record.eventType || "event") + ":" + String(record.metadata?.keySuffix || "none");
   const now = Date.now();
-  const last = telegramCooldowns.get(key) || 0;
-  if (now - last < 5 * 60 * 1000) return false;
-  telegramCooldowns.set(key, now);
+  if (now - (telegramCooldowns.get(cooldownKey) || 0) < 5 * 60 * 1000) return false;
+  telegramCooldowns.set(cooldownKey, now);
   if (telegramCooldowns.size > 1000) {
     for (const [entry, time] of telegramCooldowns) if (now - time > 60 * 60 * 1000) telegramCooldowns.delete(entry);
   }
@@ -324,9 +332,9 @@ async function sendTelegramSecurityAlert(record) {
     "🚨 HAX_NON_ROOT",
     "الحدث: " + (labels[record.eventType] || record.eventType),
     "المفتاح: " + suffix,
-    "الوقت: " + new Date(record.at).toLocaleString("en-GB", { timeZone: "UTC" }) + " UTC"
-  ].join("\\n");
-  const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(id => /^-?\\d+$/.test(id));
+    "الوقت: " + new Date(record.at).toISOString() + " UTC"
+  ].join(String.fromCharCode(10));
+  const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(validTelegramChatId);
   const results = await Promise.allSettled(chats.map(chat_id => fetch(
     "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
     {
@@ -344,12 +352,14 @@ async function listSecurityBackups() {
   const names = await fs.readdir(BACKUP_DIR);
   const files = [];
   for (const name of names) {
-    if (!/^hax-(?:daily|manual|pre-restore)-backup-[A-Za-z0-9-]+\\.json\\.gz\\.enc$/.test(name)) continue;
+    if (!isSafeBackupId(name)) continue;
     try {
       const stat = await fs.stat(path.join(BACKUP_DIR, name));
       if (stat.isFile()) files.push({
-        id: name, kind: name.includes("-daily-") ? "daily" : (name.includes("-pre-restore-") ? "pre-restore" : "manual"),
-        createdAt: stat.mtime.toISOString(), sizeBytes: stat.size
+        id: name,
+        kind: name.startsWith("hax-daily-") ? "daily" : (name.startsWith("hax-pre-restore-") ? "pre-restore" : "manual"),
+        createdAt: stat.mtime.toISOString(),
+        sizeBytes: stat.size
       });
     } catch {}
   }
@@ -375,7 +385,7 @@ async function createEncryptedSecurityBackup(kind = "manual") {
   const payload = encryptBackup(Buffer.from(JSON.stringify(store)), key);
   const stamp = new Date().toISOString().replace(/[^0-9TZ-]/g, "-");
   const id = "hax-" + kind + "-backup-" + stamp + "-" + crypto.randomBytes(4).toString("hex") + ".json.gz.enc";
-  await fs.writeFile(path.join(BACKUP_DIR, id), payload, { encoding: "binary", mode: 0o600, flag: "wx" });
+  await fs.writeFile(path.join(BACKUP_DIR, id), payload, { mode: 0o600, flag: "wx" });
   await pruneSecurityBackups();
   const stat = await fs.stat(path.join(BACKUP_DIR, id));
   return { id, kind, createdAt: stat.mtime.toISOString(), sizeBytes: stat.size };
@@ -424,22 +434,20 @@ function securityRequestAudit(req, res, next) {
         (req.path.startsWith("/api/admin/") || req.path.startsWith("/api/reseller/"))) {
       const p = req.path;
       let eventType = req.auth.role + "_action";
-      if (/\\/keys$/.test(p) && req.method === "POST") eventType = "key_created";
-      else if (/\\/keys\\//.test(p) && /\\/reset$|\\/unlink$/.test(p)) eventType = "key_device_unlinked";
-      else if (/\\/keys\\//.test(p) && req.method === "DELETE") eventType = "key_deleted";
-      else if (/\\/keys\\//.test(p) && req.method === "PATCH") {
+      if (p.endsWith("/keys") && req.method === "POST") eventType = "key_created";
+      else if (p.includes("/keys/") && (p.endsWith("/reset") || p.endsWith("/unlink"))) eventType = "key_device_unlinked";
+      else if (p.includes("/keys/") && req.method === "DELETE") eventType = "key_deleted";
+      else if (p.includes("/keys/") && req.method === "PATCH") {
         eventType = req.body?.isActive === false ? "key_disabled" : (req.body?.isActive === true ? "key_enabled" : "key_updated");
-      } else if (/\\/resellers$/.test(p) && req.method === "POST") eventType = "reseller_created";
-      else if (/\\/resellers\\//.test(p) && req.method === "DELETE") eventType = "reseller_deleted";
-      else if (/\\/balance$/.test(p)) eventType = "reseller_balance_changed";
+      } else if (p.endsWith("/resellers") && req.method === "POST") eventType = "reseller_created";
+      else if (p.includes("/resellers/") && req.method === "DELETE") eventType = "reseller_deleted";
+      else if (p.endsWith("/balance")) eventType = "reseller_balance_changed";
       else if (p.includes("/maintenance")) eventType = "maintenance_changed";
-      const keyId = req.params?.id || null;
-      const notify = eventType === "key_disabled";
       recordSecurityEvent({
         actorRole: req.auth.role, actorId: req.auth.sub, eventType,
-        targetType: /keys/.test(p) ? "key" : (/resellers/.test(p) ? "reseller" : "settings"),
-        targetId: keyId,
-        notify,
+        targetType: p.includes("/keys") ? "key" : (p.includes("/resellers") ? "reseller" : "settings"),
+        targetId: req.params?.id || null,
+        notify: eventType === "key_disabled",
         metadata: {
           method: req.method, route: p, httpStatus: res.statusCode,
           ...(req.body?.amount !== undefined ? { amount: req.body.amount } : {})
@@ -634,7 +642,7 @@ app.get("/api/admin/security/backup/list", requireAuth("admin"), securityLimiter
 
 app.get("/api/admin/security/backup/:id/download", requireAuth("admin"), securityLimiter, async (req, res) => {
   const id = String(req.params.id || "");
-  if (path.basename(id) !== id || !/^hax-(?:daily|manual|pre-restore)-backup-[A-Za-z0-9-]+\\.json\\.gz\\.enc$/.test(id)) {
+  if (!isSafeBackupId(id)) {
     return res.status(400).json({ error: "معرّف النسخة غير صالح." });
   }
   try {
@@ -652,7 +660,7 @@ app.get("/api/admin/security/backup/:id/download", requireAuth("admin"), securit
 app.post("/api/admin/security/backup/:id/restore", requireAuth("admin"), securityLimiter, async (req, res) => {
   if (req.body?.confirm !== "RESTORE") return res.status(400).json({ error: "اكتب RESTORE في خانة التأكيد لإتمام الاستعادة." });
   const id = String(req.params.id || "");
-  if (path.basename(id) !== id || !/^hax-(?:daily|manual|pre-restore)-backup-[A-Za-z0-9-]+\\.json\\.gz\\.enc$/.test(id)) {
+  if (!isSafeBackupId(id)) {
     return res.status(400).json({ error: "معرّف النسخة غير صالح." });
   }
   const key = backupEncryptionKey();
@@ -1592,7 +1600,7 @@ app.post("/api/verify", verifyLimiter, async (req, res) => {
 });
 
 app.use((req, res, next) => {
-  if (/\\.(?:html|js|css)$/i.test(req.path)) {
+  if (req.path.endsWith(".html") || req.path.endsWith(".js") || req.path.endsWith(".css")) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
     res.setHeader("Pragma", "no-cache");
     res.setHeader("Expires", "0");
