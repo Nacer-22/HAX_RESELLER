@@ -132,7 +132,7 @@ function getDurationInfo(value) {
 }
 
 const defaultSettings = () => ({ basePrice: 1, maintenance: { client: false, reseller: false, clientStartedAt: null }, adminPasswordHash: "", adminSessionVersion: 0, adminPasswordChangedAt: null });
-const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], siteVisitors: [], siteBans: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
+const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], siteVisitors: [], siteBans: [], securityAttacks: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
 let queue = Promise.resolve();
 
 async function readStore() {
@@ -148,6 +148,7 @@ async function readStore() {
       auditLogs: Array.isArray(parsed.auditLogs) ? parsed.auditLogs.slice(-10000) : [],
       siteVisitors: Array.isArray(parsed.siteVisitors) ? parsed.siteVisitors.slice(0, 10000) : [],
       siteBans: Array.isArray(parsed.siteBans) ? parsed.siteBans.slice(0, 5000) : [],
+      securityAttacks: Array.isArray(parsed.securityAttacks) ? parsed.securityAttacks.slice(0, 20000) : [],
       settings: (() => {
         const saved = parsed.settings && typeof parsed.settings === "object" ? parsed.settings : {};
         const maintenance = saved.maintenance && typeof saved.maintenance === "object" ? saved.maintenance : {};
@@ -440,6 +441,176 @@ function siteProxySecretMatches(value) {
   return expected.length >= 48 && actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
 }
 
+
+function isActiveSiteBan(ban) {
+  if (!ban || ban.active === false) return false;
+  const expiresAt = ban.expiresAt ? Date.parse(ban.expiresAt) : NaN;
+  return !Number.isFinite(expiresAt) || expiresAt > Date.now();
+}
+
+function requestClientIp(req) {
+  const forwardedIp = String(req.get("x-hax-client-ip") || "").trim();
+  if (siteProxySecretMatches(req.get("x-hax-proxy-secret")) && net.isIP(forwardedIp)) return forwardedIp;
+  const ip = String(req.ip || req.socket?.remoteAddress || "").trim();
+  return net.isIP(ip) ? ip : "";
+}
+
+function classifySecurityRequest(req) {
+  const pathValue = String(req.get("x-hax-site-path") || req.originalUrl || req.path || "").slice(0, 1600);
+  const ua = String(req.get("user-agent") || "").slice(0, 240);
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const searchable = (pathValue + " " + JSON.stringify(body).slice(0, 5000)).toLowerCase();
+  const indicators = [];
+  let category = "";
+  let severity = "info";
+  const signatures = [
+    ["command_injection", /(?:;|&&|\|\|)\s*(?:bash|sh|cmd|powershell|curl|wget|nc|netcat|python|perl|php)\b|(?:bash|sh)\s+-c|powershell\s+-enc|mkfifo|\/etc\/passwd|\/bin\/(?:bash|sh)/i],
+    ["sql_injection", /union\s+(?:all\s+)?select|information_schema|sleep\s*\(|benchmark\s*\(|or\s+1\s*=\s*1|drop\s+table|insert\s+into/i],
+    ["xss", /<\s*script|javascript\s*:|onerror\s*=|onload\s*=|<\s*svg|document\.cookie|alert\s*\(/i],
+    ["path_traversal", /(?:\.\.\/|\.\.\\|%2e%2e(?:%2f|%5c)|%252e%252e)|\/etc\/passwd|\\windows\\win\.ini/i]
+  ];
+  for (const [name, pattern] of signatures) {
+    if (pattern.test(searchable)) {
+      category = name; severity = "critical"; indicators.push(name);
+    }
+  }
+  const scannerPattern = /(?:^|\/)\.(?:env|git|svn)|wp-login|wp-admin|xmlrpc\.php|phpmyadmin|adminer|actuator|server-status|vendor\/phpunit|cgi-bin|\.aws|\.ssh/i;
+  if (!category && scannerPattern.test(pathValue)) {
+    category = "automated_scanner_probe"; severity = "high"; indicators.push("known_sensitive_path_probe");
+  }
+  const scriptPattern = /(?:curl|wget|python-requests|go-http-client|node-fetch|libwww-perl|sqlmap|nikto|nmap|masscan|zgrab|gobuster|dirbuster|ffuf|feroxbuster|nuclei|wpscan|acunetix|nessus|metasploit|termux)/i;
+  const clientType = scriptPattern.test(ua) ? "cli_or_automation" : "browser_or_unknown";
+  if (!category && clientType === "cli_or_automation" &&
+      (/^\/api\/auth\//.test(pathValue) || scannerPattern.test(pathValue))) {
+    category = "script_or_cli_access"; severity = "medium"; indicators.push("cli_automation_user_agent");
+  }
+  if (!category && /\/api\/auth\/(?:admin|reseller)\/login/.test(pathValue)) {
+    category = "authentication_attempt"; severity = "low"; indicators.push("authentication_endpoint");
+  }
+  if (!category) return null;
+  const code = String(body.code || body.key || "").replace(/\s/g, "");
+  const username = String(body.username || "").replace(/[<>\u0000-\u001f]/g, "").slice(0, 80);
+  return {
+    category, severity, indicators, clientType,
+    keySuffix: code ? code.replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase() : "",
+    keyFingerprint: code ? sha256(code).slice(0, 20) : "",
+    username
+  };
+}
+
+async function sendAttackTelegramAlert(record) {
+  if (!telegramConfigured()) return false;
+  const cooldownKey = "attack:" + sha256(record.ip || "unknown").slice(0, 16);
+  const now = Date.now();
+  if (now - (telegramCooldowns.get(cooldownKey) || 0) < 5 * 60 * 1000) return false;
+  telegramCooldowns.set(cooldownKey, now);
+  const message = [
+    "🚨 HAX_NON_ROOT · إنذار أمني",
+    "التصنيف: " + String(record.category || "غير معروف"),
+    "الخطورة: " + String(record.severity || "غير معروف"),
+    "IP: " + String(record.ip || "غير معروف"),
+    "الطلب: " + String(record.method || "GET") + " " + String(record.route || "/").slice(0, 100),
+    "الجهاز/المتصفح: " + String(record.userAgent || "غير معروف").slice(0, 130),
+    "المفتاح: " + (record.keySuffix ? "••••" + record.keySuffix : "لم يُرسل مفتاح"),
+    "الوقت: " + String(record.at || new Date().toISOString()),
+    record.autoBanned ? "⛔ تم الحظر تلقائياً لمدة 24 ساعة." : "تم تسجيل المحاولة للمراجعة."
+  ].join(String.fromCharCode(10));
+  const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(validTelegramChatId);
+  const results = await Promise.allSettled(chats.map(chat_id => fetch(
+    "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
+    { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id, text: message, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(5000) }
+  )));
+  return results.some(result => result.status === "fulfilled" && result.value.ok);
+}
+
+async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RESELLER") {
+  const ip = String(req.haxClientIp || requestClientIp(req) || "");
+  if (!ip) return null;
+  const visitorHash = req.haxVisitorHash || null;
+  const record = await mutateStore(store => {
+    const now = Date.now();
+    const at = new Date(now).toISOString();
+    const event = {
+      id: newId(), at, ip, source, category: detection.category,
+      severity: detection.severity, indicators: detection.indicators.slice(0, 8),
+      method: String(req.method || "GET").slice(0, 12),
+      route: String(req.get("x-hax-site-path") || req.originalUrl || req.path || "/").slice(0, 180),
+      statusCode: Number(statusCode || 0),
+      userAgent: String(req.get("user-agent") || "").slice(0, 240),
+      platform: String(req.get("sec-ch-ua-platform") || "").replace(/["<>]/g, "").slice(0, 60),
+      deviceModel: String(req.get("sec-ch-ua-model") || "").replace(/["<>]/g, "").slice(0, 80),
+      origin: String(req.get("origin") || "").slice(0, 180),
+      referrer: String(req.get("referer") || "").slice(0, 240),
+      clientType: detection.clientType, keySuffix: detection.keySuffix || "",
+      keyFingerprint: detection.keyFingerprint || "",
+      attemptedUsername: detection.username || "",
+      visitorHash: visitorHash || undefined
+    };
+    store.securityAttacks.unshift(event);
+    store.securityAttacks = store.securityAttacks.slice(0, 20000);
+    const recent = store.securityAttacks.filter(item =>
+      item.ip === ip && Date.parse(item.at || "") >= now - 10 * 60 * 1000
+    );
+    const repeatedAuthFailures = store.auditLogs.filter(item =>
+      item.eventType === "admin_login_failed" && item.metadata?.ip === ip &&
+      Date.parse(item.at || "") >= now - 10 * 60 * 1000
+    ).length;
+    const shouldBan = detection.severity === "critical" ||
+      recent.filter(item => item.severity !== "info").length >= 6 ||
+      repeatedAuthFailures >= 5;
+    let ban = null;
+    if (shouldBan) {
+      ban = store.siteBans.find(item => isActiveSiteBan(item) && item.ip === ip);
+      if (!ban) {
+        ban = {
+          id: newId(), type: "automatic_attack", ip, visitorHash,
+          reason: "حظر تلقائي: " + detection.category, source, active: true,
+          createdAt: at, expiresAt: new Date(now + 24 * 60 * 60 * 1000).toISOString()
+        };
+        store.siteBans.unshift(ban);
+        store.siteBans = store.siteBans.slice(0, 5000);
+      }
+      event.autoBanned = true;
+      event.banExpiresAt = ban.expiresAt || null;
+    }
+    return { event, shouldAlert: detection.severity === "critical" || Boolean(ban) };
+  });
+  if (record.shouldAlert) sendAttackTelegramAlert(record.event).catch(() => {});
+  return record.event;
+}
+
+async function isClientBlocked(ip, visitorHash = null) {
+  if (!ip) return false;
+  const store = await readStore();
+  return store.siteBans.some(item => isActiveSiteBan(item) &&
+    (item.ip === ip || (visitorHash && item.visitorHash === visitorHash)));
+}
+
+app.use(async (req, res, next) => {
+  try {
+    req.haxClientIp = requestClientIp(req);
+    const visitorId = siteProxySecretMatches(req.get("x-hax-proxy-secret"))
+      ? String(req.get("x-hax-visitor-id") || "").trim() : "";
+    req.haxVisitorHash = /^[A-Za-z0-9_-]{16,128}$/.test(visitorId) ? sha256(visitorId) : null;
+    if (req.haxClientIp && await isClientBlocked(req.haxClientIp, req.haxVisitorHash)) {
+      res.setHeader("Cache-Control", "no-store");
+      if (req.path.startsWith("/api/")) {
+        return res.status(403).json({ blocked: true, reason: "security_block", error: "تم إيقاف الوصول لهذا العنوان بسبب نشاط أمني." });
+      }
+      return res.status(403).type("html").send("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>HAX · Access blocked</title><body style='margin:0;background:#07080b;color:#fff;font:16px Arial;min-height:100vh;display:grid;place-items:center'><main style='max-width:560px;margin:24px;padding:32px;border:1px solid #7d1829;border-radius:18px;background:#111318;text-align:center'><h1 style='color:#ff475f'>تم حظر الوصول</h1><p>تم إيقاف هذا الاتصال بسبب نشاط أمني غير مسموح.</p><small style='color:#aaa'>HAX_NON_ROOT Security</small></main></body></html>");
+    }
+    const detection = classifySecurityRequest(req);
+    if (detection) res.once("finish", () => {
+      recordSecurityAttack(req, detection, res.statusCode,
+        siteProxySecretMatches(req.get("x-hax-proxy-secret")) ? "Nacer_Website" : "HAX_RESELLER"
+      ).catch(error => console.warn("[SECURITY_ATTACK_LOG]", error.message));
+    });
+    next();
+  } catch (error) { next(error); }
+});
+
 function siteProxyGate(req, res, next) {
   if (!siteProxySecretMatches(req.get("x-hax-proxy-secret"))) {
     return res.status(404).json({ error: "Not found" });
@@ -459,7 +630,7 @@ async function siteIpGate(req, res, next) {
   return siteProxyGate(req, res, async () => {
     try {
       const store = await readStore();
-      const ban = store.siteBans.find(item => item.active !== false &&
+      const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
         (item.ip === req.haxSiteIp || (req.haxVisitorHash && item.visitorHash === req.haxVisitorHash)));
       if (ban) {
         return res.status(403).json({
@@ -573,7 +744,8 @@ app.post("/api/auth/admin/login", authLimiter, async (req, res) => {
   const validUser = username === ADMIN_USERNAME;
   const validPass = await bcrypt.compare(password, expectedHash);
   if (!validUser || !validPass) {
-    await recordSecurityEvent({ actorRole: "anonymous", eventType: "admin_login_failed", targetType: "system", metadata: { reason: "invalid_credentials" } });
+    const suffix = String(username || "").replace(/[^A-Za-z0-9]/g, "").slice(-4);
+    await recordSecurityEvent({ actorRole: "anonymous", eventType: "admin_login_failed", targetType: "system", metadata: { reason: "invalid_credentials", ip: req.haxClientIp || requestClientIp(req), attemptedUsername: username.slice(0, 80), usernameSuffix: suffix } });
     return res.status(401).json({ error: "بيانات الدخول غير صحيحة." });
   }
   await recordSecurityEvent({ actorRole: "admin", actorId: "admin", eventType: "admin_login_success", targetType: "system" });
@@ -780,7 +952,7 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
     const page = String(req.get("x-hax-page") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
     const referrer = String(req.get("referer") || "").slice(0, 300);
     const result = await mutateStore(store => {
-      const ban = store.siteBans.find(item => item.active !== false &&
+      const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
         (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
       if (ban) return { blocked: true };
       let visitor = store.siteVisitors.find(item => item.visitorHash === visitorHash);
@@ -828,8 +1000,10 @@ app.get("/api/admin/site/overview", requireAuth("admin"), securityLimiter, async
     visits: store.siteVisitors.reduce((sum, item) => sum + Math.max(1, Number(item.visitCount || 1)), 0),
     visitorsToday: store.siteVisitors.filter(item => Date.parse(item.lastSeenAt || "") >= todayStart.getTime()).length,
     visitorsLast24Hours: recent.length,
-    bannedIps: store.siteBans.filter(item => item.active !== false && item.ip).length,
-    bannedVisitors: store.siteBans.filter(item => item.active !== false && item.visitorHash).length,
+    bannedIps: store.siteBans.filter(item => isActiveSiteBan(item) && item.ip).length,
+    bannedVisitors: store.siteBans.filter(item => isActiveSiteBan(item) && item.visitorHash).length,
+    attackEvents: store.securityAttacks.length,
+    severeAttacks: store.securityAttacks.filter(item => item.severity === "critical" || item.severity === "high").length,
     lastVisitAt: store.siteVisitors.reduce((latest, item) => {
       const stamp = Date.parse(item.lastSeenAt || "");
       return Number.isFinite(stamp) && stamp > latest ? stamp : latest;
@@ -854,10 +1028,28 @@ app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async
   res.json({ visitors });
 });
 
+app.get("/api/admin/security/attacks", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const store = await readStore();
+  const limit = Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 100));
+  const attacks = store.securityAttacks.slice(0, limit).map(({ visitorHash, ...item }) => ({
+    ...item, banned: store.siteBans.some(ban => isActiveSiteBan(ban) && ban.ip === item.ip)
+  }));
+  res.json({ attacks, total: store.securityAttacks.length });
+});
+
+app.get("/api/public/site/access-check", siteProxyGate, async (req, res, next) => {
+  try {
+    const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
+    res.setHeader("Cache-Control", "no-store");
+    if (blocked) return res.status(403).json({ allowed: false, blocked: true, error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT." });
+    return res.json({ allowed: true });
+  } catch (error) { next(error); }
+});
+
 app.get("/api/admin/site/bans", requireAuth("admin"), securityLimiter, async (_req, res) => {
   const store = await readStore();
   const bans = store.siteBans
-    .filter(item => item.active !== false)
+    .filter(item => isActiveSiteBan(item))
     .sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || ""));
   res.json({ bans });
 });
@@ -867,7 +1059,7 @@ app.post("/api/admin/site/bans", requireAuth("admin"), securityLimiter, async (r
   const reason = String(req.body?.reason || "حظر إداري").replace(/[<>\\u0000-\\u001f]/g, "").trim().slice(0, 200);
   if (!net.isIP(ip)) return res.status(400).json({ error: "أدخل عنوان IPv4 أو IPv6 صحيحاً." });
   const result = await mutateStore(store => {
-    const existing = store.siteBans.find(item => item.active !== false && item.ip === ip);
+    const existing = store.siteBans.find(item => isActiveSiteBan(item) && item.ip === ip);
     if (existing) {
       existing.reason = reason || existing.reason;
       return { ban: existing, created: false };
@@ -895,7 +1087,7 @@ app.post("/api/admin/site/visitors/:id/ban", requireAuth("admin"), securityLimit
   const visitor = (await readStore()).siteVisitors.find(item => item.id === req.params.id);
   if (!visitor || !net.isIP(String(visitor.ip || ""))) return res.status(404).json({ error: "الزائر غير موجود." });
   const result = await mutateStore(store => {
-    const existing = store.siteBans.find(item => item.active !== false &&
+    const existing = store.siteBans.find(item => isActiveSiteBan(item) &&
       (item.ip === visitor.ip || item.visitorHash === visitor.visitorHash));
     if (existing) {
       existing.ip = visitor.ip;
