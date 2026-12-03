@@ -42,6 +42,8 @@ const SUBSCRIPTION_CONFIG_GITHUB_PATH = "7WAY.json";
 const SUBSCRIPTION_CONFIG_GITHUB_BRANCH = "main";
 const SUBSCRIPTION_CONFIG_MAX_BYTES = 4 * 1024 * 1024;
 const SUBSCRIPTION_CONFIG_BACKUP_DIR = path.join(path.dirname(DATA_FILE), "subscription-config-backups");
+const SUBSCRIPTION_CONFIG_ACTIVE_DIR = path.join(path.dirname(DATA_FILE), "subscription-active");
+const SUBSCRIPTION_CONFIG_ACTIVE_FILE = path.join(SUBSCRIPTION_CONFIG_ACTIVE_DIR, "7WAY.json");
 
 const OFFERWALLME_PUBLIC_API_KEY = process.env.OFFERWALLME_PUBLIC_API_KEY || "";
 const OFFERWALLME_PRIVATE_SECRET = process.env.OFFERWALLME_PRIVATE_SECRET || "";
@@ -111,7 +113,7 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
   // Keep the subscription's secret-protected endpoint out of this shared-IP limiter:
   // all proxy requests originate from Railway's egress and would throttle every customer.
-  skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/"),
+  skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/") || req.path.startsWith("/private/subscription-config/"),
   message: { error: "طلبات كثيرة من هذا الاتصال. حاول بعد قليل." }
 });
 app.use("/api", apiLimiter);
@@ -604,7 +606,8 @@ app.use(async (req, res, next) => {
     // for this route. The route itself still validates the internal secret,
     // token, device HWID hash, activation and expiry before serving anything.
     if (
-      req.path.startsWith("/api/private/subscription/") &&
+      (req.path.startsWith("/api/private/subscription/") ||
+       req.path.startsWith("/api/private/subscription-config/")) &&
       suppliedSubscriptionSecretMatches(req.get("x-hax-subscription-secret"))
     ) {
       req.haxClientIp = "";
@@ -817,15 +820,15 @@ app.post("/api/auth/reseller/login", authLimiter, async (req, res) => {
 
 
 
-async function getGithubSubscriptionConfig() {
+async function getGithubSubscriptionFile(filename) {
+  if (!SUPPORTED_SUBSCRIPTION_FILES.has(filename)) throw new Error("SUBSCRIPTION_FILE_UNSUPPORTED");
   if (!GITHUB_CONFIG_TOKEN) {
     const error = new Error("GITHUB_CONFIG_TOKEN_MISSING");
     error.code = "GITHUB_CONFIG_TOKEN_MISSING";
     throw error;
   }
   const url = "https://api.github.com/repos/" + SUBSCRIPTION_CONFIG_GITHUB_REPO +
-    "/contents/" + encodeURIComponent(SUBSCRIPTION_CONFIG_GITHUB_PATH) +
-    "?ref=" + encodeURIComponent(SUBSCRIPTION_CONFIG_GITHUB_BRANCH);
+    "/contents/" + encodeURIComponent(filename) + "?ref=" + encodeURIComponent(SUBSCRIPTION_CONFIG_GITHUB_BRANCH);
   const response = await fetch(url, {
     headers: {
       Authorization: "Bearer " + GITHUB_CONFIG_TOKEN,
@@ -837,12 +840,22 @@ async function getGithubSubscriptionConfig() {
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.sha || typeof data.content !== "string") {
-    const error = new Error("تعذر قراءة 7WAY.json من GitHub (HTTP " + response.status + ").");
+    const error = new Error("تعذر قراءة الملف من المصدر الاحتياطي (HTTP " + response.status + ").");
     error.code = "GITHUB_CONFIG_READ_FAILED";
     throw error;
   }
-  const currentContent = Buffer.from(data.content.replace(/\s/g, ""), "base64");
-  return { sha: data.sha, content: currentContent, size: currentContent.length };
+  const content = Buffer.from(data.content.replace(/\\s/g, ""), "base64");
+  return { sha: data.sha, content, size: content.length, source: "github" };
+}
+
+async function getGithubSubscriptionConfig() {
+  try {
+    const content = await fs.readFile(SUBSCRIPTION_CONFIG_ACTIVE_FILE);
+    return { sha: null, content, size: content.length, source: "railway_persistent" };
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  return getGithubSubscriptionFile(SUBSCRIPTION_CONFIG_GITHUB_PATH);
 }
 
 async function saveEncryptedSubscriptionConfigBackup(content) {
@@ -875,7 +888,7 @@ app.get("/api/admin/subscription-config/status", requireAuth("admin"), securityL
     res.json({
       ok: true, repository: SUBSCRIPTION_CONFIG_GITHUB_REPO,
       path: SUBSCRIPTION_CONFIG_GITHUB_PATH, branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH,
-      sizeBytes: current.size, sha: current.sha
+      sizeBytes: current.size, sha: current.sha, source: current.source
     });
   } catch (error) {
     res.status(503).json({ error: error.message || "تعذر قراءة حالة ملف الاشتراك." });
@@ -888,14 +901,10 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
     try {
       const raw = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
       if (!raw.length) return res.status(400).json({ error: "الملف فارغ." });
-      if (raw.length > SUBSCRIPTION_CONFIG_MAX_BYTES) {
-        return res.status(413).json({ error: "حجم الملف يتجاوز 4 ميغابايت." });
-      }
+      if (raw.length > SUBSCRIPTION_CONFIG_MAX_BYTES) return res.status(413).json({ error: "حجم الملف يتجاوز 4 ميغابايت." });
 
-      // Fetch the current blob SHA and create an encrypted rollback copy before writing.
       const current = await getGithubSubscriptionConfig();
       const backupId = await saveEncryptedSubscriptionConfigBackup(current.content);
-
       const decodeHeader = (value, fallback) => {
         try { return decodeURIComponent(String(value || "")) || fallback; }
         catch { return fallback; }
@@ -905,66 +914,33 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
       const originalMimeType = decodeHeader(req.get("x-hax-original-mime-type"), "application/octet-stream")
         .replace(/[\u0000-\u001f]/g, "").slice(0, 120);
 
-      const encodedPath = SUBSCRIPTION_CONFIG_GITHUB_PATH.split("/").map(encodeURIComponent).join("/");
-      const url = "https://api.github.com/repos/" + SUBSCRIPTION_CONFIG_GITHUB_REPO +
-        "/contents/" + encodedPath;
-      const githubResponse = await fetch(url, {
-        method: "PUT",
-        headers: {
-          Authorization: "Bearer " + GITHUB_CONFIG_TOKEN,
-          Accept: "application/vnd.github+json",
-          "Content-Type": "application/json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "HAX-NON-ROOT-subscription-config"
-        },
-        body: JSON.stringify({
-          message: "Replace 7WAY.json content through HAX Telegram admin",
-          content: raw.toString("base64"),
-          sha: current.sha,
-          branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH
-        }),
-        signal: AbortSignal.timeout(20000)
-      });
-      const githubResult = await githubResponse.json().catch(() => ({}));
-      if (!githubResponse.ok || !githubResult.content?.sha) {
-        let message = "تعذر حفظ الملف على GitHub (HTTP " + githubResponse.status + "). النسخة الاحتياطية محفوظة.";
-        if (githubResponse.status === 403) {
-          message = "رمز GITHUB_CONFIG_TOKEN لا يملك صلاحية الكتابة Contents: Read and write على المستودع Nacer-22/HAX_NON_ROOT.";
-        } else if (githubResponse.status === 409) {
-          message = "تغير الملف على GitHub أثناء الرفع. أعد المحاولة.";
-        } else if (githubResponse.status === 404) {
-          message = "تعذر العثور على المستودع أو الملف في GitHub. تحقق من صلاحيات الرمز واسم المستودع.";
-        }
-        const error = new Error(message);
-        error.code = githubResponse.status === 403 ? "GITHUB_CONFIG_WRITE_FORBIDDEN" : "GITHUB_CONFIG_WRITE_FAILED";
-        throw error;
+      await fs.mkdir(SUBSCRIPTION_CONFIG_ACTIVE_DIR, { recursive: true });
+      const temporaryFile = SUBSCRIPTION_CONFIG_ACTIVE_FILE + "." + crypto.randomBytes(6).toString("hex") + ".tmp";
+      try {
+        await fs.writeFile(temporaryFile, raw, { flag: "wx", mode: 0o600 });
+        await fs.rename(temporaryFile, SUBSCRIPTION_CONFIG_ACTIVE_FILE);
+      } catch (writeError) {
+        await fs.unlink(temporaryFile).catch(() => {});
+        throw writeError;
       }
 
-      const commitSha = githubResult.commit?.sha || "";
       await recordSecurityEvent({
         actorRole: "admin", actorId: req.auth.sub,
         eventType: "subscription_config_replaced",
         targetType: "settings",
         targetId: "7WAY.json",
-        metadata: { sizeBytes: raw.length, source: "telegram_bot" }
+        metadata: { sizeBytes: raw.length, source: "telegram_bot", storage: "railway_persistent" }
       });
       res.setHeader("Cache-Control", "no-store");
       return res.json({
-        ok: true,
-        message: "تم استبدال محتوى 7WAY.json بنجاح.",
-        repository: SUBSCRIPTION_CONFIG_GITHUB_REPO,
-        path: SUBSCRIPTION_CONFIG_GITHUB_PATH,
-        branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH,
-        originalFilename,
-        originalMimeType,
-        sizeBytes: raw.length,
-        backupId,
-        commitSha
+        ok: true, message: "تم استبدال محتوى 7WAY.json وحفظه على التخزين الدائم.",
+        repository: SUBSCRIPTION_CONFIG_GITHUB_REPO, path: SUBSCRIPTION_CONFIG_GITHUB_PATH,
+        branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH, originalFilename, originalMimeType,
+        sizeBytes: raw.length, source: "railway_persistent", backupId, commitSha: null
       });
     } catch (error) {
-      const status = error.code === "GITHUB_CONFIG_WRITE_FORBIDDEN" ? 403 :
-        error.statusCode === 413 ? 413 : (error.message === "الملف فارغ." ? 400 : 503);
-      return res.status(status).json({ error: error.message || "تعذر استبدال محتوى الملف." });
+      const status = error.statusCode === 413 ? 413 : (error.message === "الملف فارغ." ? 400 : 503);
+      return res.status(status).json({ error: error.message || "تعذر حفظ الملف." });
     }
   }
 );
@@ -2136,6 +2112,25 @@ function inferDeviceFromUserAgent(userAgent) {
   if (/Linux/i.test(ua)) return "Linux device · " + browser;
   return ("جهاز غير محدد · " + browser).slice(0, 80);
 }
+
+app.get("/api/private/subscription-config/:filename", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+  res.setHeader("Pragma", "no-cache");
+  if (!suppliedSubscriptionSecretMatches(req.get("x-hax-subscription-secret"))) {
+    return res.status(404).type("text/plain").send("Not found");
+  }
+  const filename = String(req.params.filename || "");
+  if (!SUPPORTED_SUBSCRIPTION_FILES.has(filename)) return res.status(404).type("text/plain").send("Not found");
+  try {
+    const file = filename === "7WAY.json" ? await getGithubSubscriptionConfig() : await getGithubSubscriptionFile(filename);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", String(file.content.length));
+    return res.status(200).send(file.content);
+  } catch (error) {
+    console.error("[PRIVATE_SUBSCRIPTION_CONFIG]", error.code || error.message);
+    return res.status(503).type("text/plain").send("Subscription configuration unavailable");
+  }
+});
 
 app.get("/api/private/subscription/:token", async (req, res) => {
   res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
