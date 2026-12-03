@@ -892,7 +892,7 @@ async function saveEncryptedSubscriptionConfigBackup(content) {
   await fs.mkdir(SUBSCRIPTION_CONFIG_BACKUP_DIR, { recursive: true });
   const stamp = new Date().toISOString().replace(/[^0-9TZ-]/g, "-");
   const id = "hax-7way-backup-" + stamp + "-" + crypto.randomBytes(4).toString("hex") + ".bin.gz.enc";
-  const encrypted = encryptBackup(Buffer.isBuffer(content) ? content : Buffer.from(content));
+  const encrypted = encryptBackup(Buffer.isBuffer(content) ? content : Buffer.from(content), key);
   const file = path.join(SUBSCRIPTION_CONFIG_BACKUP_DIR, id);
   await fs.writeFile(file, encrypted, { flag: "wx", mode: 0o600 });
   const names = (await fs.readdir(SUBSCRIPTION_CONFIG_BACKUP_DIR))
