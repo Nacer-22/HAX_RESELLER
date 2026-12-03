@@ -619,7 +619,31 @@ app.use(async (req, res, next) => {
     const visitorId = siteProxySecretMatches(req.get("x-hax-proxy-secret"))
       ? String(req.get("x-hax-visitor-id") || "").trim() : "";
     req.haxVisitorHash = /^[A-Za-z0-9_-]{16,128}$/.test(visitorId) ? sha256(visitorId) : null;
-    if (req.haxClientIp && await isClientBlocked(req.haxClientIp, req.haxVisitorHash)) {
+    // A banned public IP must not lock the owner out of the admin system.
+    // Allow the rate-limited admin login endpoint so valid credentials can be
+    // checked, then allow /api/admin/* only when its Bearer token is a current
+    // signed admin session. Reseller/public requests remain subject to IP bans.
+    const isAdminLoginRequest = req.method === "POST" && req.path === "/api/auth/admin/login";
+    let hasCurrentAdminSession = false;
+    if (req.path.startsWith("/api/admin/")) {
+      const header = String(req.headers.authorization || "");
+      const token = header.startsWith("Bearer ") ? header.slice(7) : "";
+      if (token) {
+        try {
+          const payload = jwt.verify(token, JWT_SECRET, { issuer: "hax-reseller", algorithms: ["HS256"] });
+          if (payload && payload.role === "admin") {
+            const authStore = await readStore();
+            hasCurrentAdminSession =
+              Number(payload.sessionVersion || 0) === Number(authStore.settings.adminSessionVersion || 0);
+          }
+        } catch {
+          hasCurrentAdminSession = false;
+        }
+      }
+    }
+
+    if (req.haxClientIp && await isClientBlocked(req.haxClientIp, req.haxVisitorHash) &&
+        !isAdminLoginRequest && !hasCurrentAdminSession) {
       res.setHeader("Cache-Control", "no-store");
       if (req.path.startsWith("/api/")) {
         return res.status(403).json({ blocked: true, reason: "security_block", error: "تم إيقاف الوصول لهذا العنوان بسبب نشاط أمني." });
