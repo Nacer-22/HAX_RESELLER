@@ -36,6 +36,13 @@ const SUBSCRIPTION_INTERNAL_SECRET = process.env.SUBSCRIPTION_INTERNAL_SECRET ||
 const SUBSCRIPTION_PUBLIC_BASE_URL = String(process.env.SUBSCRIPTION_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
 const HAX_SITE_PROXY_SECRET = process.env.HAX_SITE_PROXY_SECRET || "";
 const SUBSCRIPTION_CONFIG_FILE = process.env.SUBSCRIPTION_CONFIG_FILE || "7WAY.json";
+const GITHUB_CONFIG_TOKEN = process.env.GITHUB_CONFIG_TOKEN || "";
+const SUBSCRIPTION_CONFIG_GITHUB_REPO = "Nacer-22/HAX_NON_ROOT";
+const SUBSCRIPTION_CONFIG_GITHUB_PATH = "7WAY.json";
+const SUBSCRIPTION_CONFIG_GITHUB_BRANCH = "main";
+const SUBSCRIPTION_CONFIG_MAX_BYTES = 4 * 1024 * 1024;
+const SUBSCRIPTION_CONFIG_BACKUP_DIR = path.join(path.dirname(DATA_FILE), "subscription-config-backups");
+
 const OFFERWALLME_PUBLIC_API_KEY = process.env.OFFERWALLME_PUBLIC_API_KEY || "";
 const OFFERWALLME_PRIVATE_SECRET = process.env.OFFERWALLME_PRIVATE_SECRET || "";
 const OFFERWALLME_BEARER_TOKEN = process.env.OFFERWALLME_BEARER_TOKEN || "";
@@ -795,6 +802,157 @@ app.post("/api/auth/reseller/login", authLimiter, async (req, res) => {
   return res.json({ token: issueToken(reseller.id, "reseller"), role: "reseller", expiresIn: 28800 });
 });
 
+
+
+async function getGithubSubscriptionConfig() {
+  if (!GITHUB_CONFIG_TOKEN) {
+    const error = new Error("GITHUB_CONFIG_TOKEN_MISSING");
+    error.code = "GITHUB_CONFIG_TOKEN_MISSING";
+    throw error;
+  }
+  const url = "https://api.github.com/repos/" + SUBSCRIPTION_CONFIG_GITHUB_REPO +
+    "/contents/" + encodeURIComponent(SUBSCRIPTION_CONFIG_GITHUB_PATH) +
+    "?ref=" + encodeURIComponent(SUBSCRIPTION_CONFIG_GITHUB_BRANCH);
+  const response = await fetch(url, {
+    headers: {
+      Authorization: "Bearer " + GITHUB_CONFIG_TOKEN,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "HAX-NON-ROOT-subscription-config"
+    },
+    signal: AbortSignal.timeout(15000)
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || !data.sha || typeof data.content !== "string") {
+    const error = new Error("تعذر قراءة 7WAY.json من GitHub (HTTP " + response.status + ").");
+    error.code = "GITHUB_CONFIG_READ_FAILED";
+    throw error;
+  }
+  const currentContent = Buffer.from(data.content.replace(/\s/g, ""), "base64").toString("utf8");
+  return { sha: data.sha, content: currentContent, size: Buffer.byteLength(currentContent, "utf8") };
+}
+
+function validateSubscriptionConfigJson(raw) {
+  if (typeof raw !== "string" || !raw.trim()) throw new Error("أرسل ملف JSON غير فارغ.");
+  const size = Buffer.byteLength(raw, "utf8");
+  if (size > SUBSCRIPTION_CONFIG_MAX_BYTES) throw new Error("حجم ملف JSON يتجاوز 4 ميغابايت.");
+  let parsed;
+  try { parsed = JSON.parse(raw.replace(/^\uFEFF/, "")); }
+  catch { throw new Error("ملف JSON غير صالح. لم يتم تغيير الملف الأصلي."); }
+  const profiles = Array.isArray(parsed) ? parsed : [parsed];
+  if (!profiles.length || profiles.length > 1000 ||
+      profiles.some(profile => !profile || typeof profile !== "object" || Array.isArray(profile))) {
+    throw new Error("صيغة JSON غير مدعومة. يجب أن يحتوي الملف على إعداد واحد أو قائمة إعدادات.");
+  }
+  for (const profile of profiles) {
+    if (!Array.isArray(profile.inbounds) || !Array.isArray(profile.outbounds)) {
+      throw new Error("كل إعداد يجب أن يحتوي على inbounds و outbounds على شكل قوائم.");
+    }
+  }
+  return { parsed, size, profiles: profiles.length };
+}
+
+async function saveEncryptedSubscriptionConfigBackup(content) {
+  const key = backupEncryptionKey();
+  if (!key) {
+    const error = new Error("BACKUP_ENCRYPTION_KEY_MISSING");
+    error.code = "BACKUP_ENCRYPTION_KEY_MISSING";
+    throw error;
+  }
+  await fs.mkdir(SUBSCRIPTION_CONFIG_BACKUP_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[^0-9TZ-]/g, "-");
+  const id = "hax-7way-backup-" + stamp + "-" + crypto.randomBytes(4).toString("hex") + ".json.gz.enc";
+  const encrypted = encryptBackup(Buffer.from(content, "utf8"), key);
+  const file = path.join(SUBSCRIPTION_CONFIG_BACKUP_DIR, id);
+  await fs.writeFile(file, encrypted, { flag: "wx", mode: 0o600 });
+  const names = (await fs.readdir(SUBSCRIPTION_CONFIG_BACKUP_DIR))
+    .filter(name => /^hax-7way-backup-[A-Za-z0-9_.-]+\.json\.gz\.enc$/.test(name))
+    .sort()
+    .reverse();
+  for (const old of names.slice(10)) {
+    await fs.unlink(path.join(SUBSCRIPTION_CONFIG_BACKUP_DIR, old)).catch(() => {});
+  }
+  return id;
+}
+
+app.get("/api/admin/subscription-config/status", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  try {
+    const current = await getGithubSubscriptionConfig();
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      ok: true, repository: SUBSCRIPTION_CONFIG_GITHUB_REPO,
+      path: SUBSCRIPTION_CONFIG_GITHUB_PATH, branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH,
+      sizeBytes: current.size, sha: current.sha
+    });
+  } catch (error) {
+    res.status(503).json({ error: error.message || "تعذر قراءة حالة ملف الاشتراك." });
+  }
+});
+
+app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
+  express.text({ type: "text/plain", limit: "4mb" }),
+  async (req, res) => {
+    try {
+      const raw = typeof req.body === "string" ? req.body : "";
+      const validation = validateSubscriptionConfigJson(raw);
+      const current = await getGithubSubscriptionConfig();
+
+      // Save an encrypted copy before replacing the live GitHub file.
+      const backupId = await saveEncryptedSubscriptionConfigBackup(current.content);
+      const normalizedContent = JSON.stringify(validation.parsed, null, 2) + "\n";
+      const encodedPath = SUBSCRIPTION_CONFIG_GITHUB_PATH.split("/").map(encodeURIComponent).join("/");
+      const url = "https://api.github.com/repos/" + SUBSCRIPTION_CONFIG_GITHUB_REPO +
+        "/contents/" + encodedPath;
+      const githubResponse = await fetch(url, {
+        method: "PUT",
+        headers: {
+          Authorization: "Bearer " + GITHUB_CONFIG_TOKEN,
+          Accept: "application/vnd.github+json",
+          "Content-Type": "application/json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "HAX-NON-ROOT-subscription-config"
+        },
+        body: JSON.stringify({
+          message: "Update 7WAY.json through HAX Telegram admin",
+          content: Buffer.from(normalizedContent, "utf8").toString("base64"),
+          sha: current.sha,
+          branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH
+        }),
+        signal: AbortSignal.timeout(20000)
+      });
+      const githubResult = await githubResponse.json().catch(() => ({}));
+      if (!githubResponse.ok || !githubResult.content?.sha) {
+        const error = new Error("تعذر حفظ الملف على GitHub (HTTP " + githubResponse.status + "). النسخة الاحتياطية محفوظة.");
+        error.code = "GITHUB_CONFIG_WRITE_FAILED";
+        throw error;
+      }
+
+      const commitSha = githubResult.commit?.sha || "";
+      await recordSecurityEvent({
+        actorRole: "admin", actorId: req.auth.sub,
+        eventType: "subscription_config_replaced",
+        targetType: "settings",
+        targetId: "7WAY.json",
+        metadata: { sizeBytes: Buffer.byteLength(normalizedContent, "utf8"), count: validation.profiles, source: "telegram_bot" }
+      });
+      res.setHeader("Cache-Control", "no-store");
+      return res.json({
+        ok: true,
+        message: "تم استبدال 7WAY.json بنجاح.",
+        repository: SUBSCRIPTION_CONFIG_GITHUB_REPO,
+        path: SUBSCRIPTION_CONFIG_GITHUB_PATH,
+        branch: SUBSCRIPTION_CONFIG_GITHUB_BRANCH,
+        sizeBytes: Buffer.byteLength(normalizedContent, "utf8"),
+        profiles: validation.profiles,
+        backupId,
+        commitSha
+      });
+    } catch (error) {
+      const status = /JSON|inbounds|outbounds|حجم ملف|إعداد/.test(error.message) ? 400 : 503;
+      return res.status(status).json({ error: error.message || "تعذر استبدال ملف الاشتراك." });
+    }
+  }
+);
 
 app.get("/api/admin/security/overview", requireAuth("admin"), securityLimiter, async (_req, res) => {
   const store = await readStore();
