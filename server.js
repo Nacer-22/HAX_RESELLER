@@ -844,7 +844,7 @@ async function getGithubSubscriptionFile(filename) {
     error.code = "GITHUB_CONFIG_READ_FAILED";
     throw error;
   }
-  const content = Buffer.from(data.content.replace(/\\s/g, ""), "base64");
+  const content = Buffer.from(data.content.replace(/\s/g, ""), "base64");
   return { sha: data.sha, content, size: content.length, source: "github" };
 }
 
