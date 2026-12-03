@@ -835,21 +835,13 @@ async function getGithubSubscriptionConfig() {
 function validateSubscriptionConfigJson(raw) {
   if (typeof raw !== "string" || !raw.trim()) throw new Error("أرسل ملف JSON غير فارغ.");
   const size = Buffer.byteLength(raw, "utf8");
-  if (size > SUBSCRIPTION_CONFIG_MAX_BYTES) throw new Error("حجم ملف JSON يتجاوز 4 ميغابايت.");
+  if (size > SUBSCRIPTION_CONFIG_MAX_BYTES) throw new Error("حجم الملف يتجاوز 4 ميغابايت.");
   let parsed;
   try { parsed = JSON.parse(raw.replace(/^\uFEFF/, "")); }
-  catch { throw new Error("ملف JSON غير صالح. لم يتم تغيير الملف الأصلي."); }
-  const profiles = Array.isArray(parsed) ? parsed : [parsed];
-  if (!profiles.length || profiles.length > 1000 ||
-      profiles.some(profile => !profile || typeof profile !== "object" || Array.isArray(profile))) {
-    throw new Error("صيغة JSON غير مدعومة. يجب أن يحتوي الملف على إعداد واحد أو قائمة إعدادات.");
-  }
-  for (const profile of profiles) {
-    if (!Array.isArray(profile.inbounds) || !Array.isArray(profile.outbounds)) {
-      throw new Error("كل إعداد يجب أن يحتوي على inbounds و outbounds على شكل قوائم.");
-    }
-  }
-  return { parsed, size, profiles: profiles.length };
+  catch { throw new Error("الملف ليس JSON صالحاً. لم يتم تغيير الملف الأصلي."); }
+  // Accept any valid JSON value and structure. The destination remains 7WAY.json,
+  // so non-JSON/binary uploads are intentionally rejected to avoid corrupting subscriptions.
+  return { parsed, size, profiles: Array.isArray(parsed) ? parsed.length : (parsed && typeof parsed === "object" ? 1 : 0) };
 }
 
 async function saveEncryptedSubscriptionConfigBackup(content) {
