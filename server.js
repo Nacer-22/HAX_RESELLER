@@ -92,6 +92,8 @@ const apiLimiter = rateLimit({
   limit: 300,
   standardHeaders: "draft-7",
   legacyHeaders: false,
+  // Keep the subscription's secret-protected endpoint out of this shared-IP limiter:
+  // all proxy requests originate from Railway's egress and would throttle every customer.
   skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/"),
   message: { error: "طلبات كثيرة من هذا الاتصال. حاول بعد قليل." }
 });
@@ -997,7 +999,7 @@ app.post("/api/check", verifyLimiter, async (req, res) => {
   if (!key) return res.json({ valid: false, reason: "code_not_found" });
   if (key.isActive === false) return res.json({ valid: false, reason: "code_disabled" });
   if (key.expiresAt && new Date(key.expiresAt).getTime() <= Date.now()) return res.json({ valid: false, reason: "code_expired" });
-  return res.json({ valid: true, expires_at: key.expiresAt || null, started: Boolean(key.expiresAt), created_at: key.createdAt, max_devices: key.devices, code: key.code });
+  return res.json({ valid: true, expires_at: key.expiresAt || null, started: Boolean(key.expiresAt), created_at: key.createdAt, max_devices: key.devices });
 });
 
 function inferDeviceFromUserAgent(userAgent) {
@@ -1037,23 +1039,14 @@ app.get("/api/private/subscription/:token", async (req, res) => {
   const store = await readStore();
   const activation = store.activations.find(item => item.subscriptionTokenHash === sha256(token));
   if (!activation) {
-    return res.status(410).json({ ok: false, expired: true });
+    // Unknown opaque token: distinguish from a real expired activation.
+    // The public Railway subscription proxy maps this to a harmless decoy profile.
+    return res.status(404).json({ ok: false, not_found: true });
   }
   const key = store.keys.find(item => item.id === activation.keyId);
   const expiry = key && Date.parse(key.expiresAt || "");
-  const filenameForKey = key
-    ? (SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
-      ? key.subscriptionFile
-      : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json"))
-    : null;
   if (!key || key.isActive === false || !Number.isFinite(expiry) || expiry <= Date.now()) {
-    return res.status(410).json({
-      ok: false,
-      expired: true,
-      filename: filenameForKey,
-      key_code: key ? key.code : null,
-      expires_at: key ? key.expiresAt : null
-    });
+    return res.status(410).json({ ok: false, expired: true });
   }
   if (store.settings.maintenance.client) {
     return res.status(503).type("text/plain").send("Le service est temporairement indisponible.");
@@ -1061,7 +1054,8 @@ app.get("/api/private/subscription/:token", async (req, res) => {
   const filename = SUPPORTED_SUBSCRIPTION_FILES.has(key.subscriptionFile)
     ? key.subscriptionFile
     : (SUPPORTED_SUBSCRIPTION_FILES.has(SUBSCRIPTION_CONFIG_FILE) ? SUBSCRIPTION_CONFIG_FILE : "7WAY.json");
-  return res.json({ ok: true, filename, expires_at: key.expiresAt, key_code: key.code });
+  const keySuffix = String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase();
+  return res.json({ ok: true, filename, expires_at: key.expiresAt, key_suffix: keySuffix });
 });
 
 app.post("/api/verify", verifyLimiter, async (req, res) => {
