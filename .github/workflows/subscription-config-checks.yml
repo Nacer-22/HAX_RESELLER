@@ -1,0 +1,25 @@
+name: HAX Reseller Subscription Config Checks
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server.js"
+      - "security-utils.js"
+      - "test/**"
+      - ".github/workflows/subscription-config-checks.yml"
+  workflow_dispatch:
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - run: npm install --no-audit --no-fund
+      - name: Check server syntax
+        run: node --check server.js
+      - name: Run unit tests
+        run: npm test
