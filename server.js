@@ -1028,6 +1028,90 @@ app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async
   res.json({ visitors });
 });
 
+app.get("/api/private/security/access", siteProxyGate, async (req, res, next) => {
+  try {
+    const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
+    res.setHeader("Cache-Control", "no-store");
+    return res.json({ allowed: !blocked, blocked });
+  } catch (error) { next(error); }
+});
+
+app.post("/api/private/security/report", siteProxyGate, async (req, res, next) => {
+  try {
+    const categories = new Set(["command_injection", "sql_injection", "xss", "path_traversal",
+      "automated_scanner_probe", "script_or_cli_access", "authentication_attempt", "admin_login_failed"]);
+    const category = String(req.body?.category || "");
+    if (!categories.has(category)) return res.status(400).json({ error: "نوع الحدث غير صالح." });
+    const severity = ["info", "low", "medium", "high", "critical"].includes(req.body?.severity)
+      ? req.body.severity : "low";
+    const indicators = Array.isArray(req.body?.indicators)
+      ? req.body.indicators.map(value => String(value).slice(0, 50)).slice(0, 8) : [];
+    const fakeReq = {
+      haxClientIp: req.haxSiteIp,
+      haxVisitorHash: req.haxVisitorHash,
+      method: String(req.body?.method || "GET").slice(0, 12),
+      originalUrl: String(req.body?.route || "/").slice(0, 180),
+      path: String(req.body?.route || "/").slice(0, 180),
+      body: {},
+      get(name) {
+        const values = {
+          "user-agent": req.body?.userAgent,
+          "sec-ch-ua-platform": req.body?.platform,
+          "sec-ch-ua-model": req.body?.deviceModel,
+          "origin": req.body?.origin,
+          "referer": req.body?.referrer
+        };
+        return String(values[String(name).toLowerCase()] || "");
+      }
+    };
+    const detection = {
+      category, severity, indicators,
+      clientType: String(req.body?.clientType || "browser_or_unknown").slice(0, 40),
+      keySuffix: String(req.body?.keySuffix || "").replace(/[^A-Za-z0-9]/g, "").slice(-4),
+      keyFingerprint: String(req.body?.keyFingerprint || "").replace(/[^A-Fa-f0-9]/g, "").slice(0, 20),
+      username: String(req.body?.attemptedUsername || "").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 80)
+    };
+    const event = await recordSecurityAttack(fakeReq, detection, Number(req.body?.statusCode || 0), "HAX_PASSWORD");
+    res.status(201).json({ ok: true, eventId: event?.id || null });
+  } catch (error) { next(error); }
+});
+
+app.get("/api/private/security/attacks", siteProxyGate, async (_req, res) => {
+  const store = await readStore();
+  res.json({ attacks: store.securityAttacks.slice(0, 200), total: store.securityAttacks.length });
+});
+
+app.get("/api/private/security/bans", siteProxyGate, async (_req, res) => {
+  const store = await readStore();
+  res.json({ bans: store.siteBans.filter(isActiveSiteBan).sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || "")) });
+});
+
+app.post("/api/private/security/ban", siteProxyGate, async (req, res) => {
+  const ip = String(req.body?.ip || "").trim();
+  const reason = String(req.body?.reason || "حظر من لوحة الإدارة").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
+  if (!net.isIP(ip)) return res.status(400).json({ error: "عنوان IP غير صالح." });
+  const result = await mutateStore(store => {
+    const existing = store.siteBans.find(item => isActiveSiteBan(item) && item.ip === ip);
+    if (existing) return existing;
+    const ban = { id: newId(), type: "manual", ip, reason, active: true,
+      createdAt: new Date().toISOString(), actorId: "HAX_PASSWORD" };
+    store.siteBans.unshift(ban);
+    return ban;
+  });
+  res.json({ ok: true, ban: result });
+});
+
+app.delete("/api/private/security/bans/:id", siteProxyGate, async (req, res) => {
+  const result = await mutateStore(store => {
+    const ban = store.siteBans.find(item => item.id === req.params.id && item.active !== false);
+    if (!ban) return null;
+    ban.active = false; ban.revokedAt = new Date().toISOString(); ban.revokedBy = "HAX_PASSWORD";
+    return { ip: ban.ip };
+  });
+  if (!result) return res.status(404).json({ error: "الحظر غير موجود." });
+  res.json({ ok: true, ip: result.ip });
+});
+
 app.get("/api/admin/security/attacks", requireAuth("admin"), securityLimiter, async (req, res) => {
   const store = await readStore();
   const limit = Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 100));
