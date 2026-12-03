@@ -453,8 +453,9 @@ function siteProxyGate(req, res, next) {
 }
 
 async function siteIpGate(req, res, next) {
-  // Preserve normal site operation until the matching private PHP config is installed.
-  if (!HAX_SITE_PROXY_SECRET) return next();
+  // Legacy site proxies without the new private header keep working until InfinityFree files are replaced.
+  // Once the new PHP proxy sends the header, validation and IP/browser bans are enforced.
+  if (!req.get("x-hax-proxy-secret")) return next();
   return siteProxyGate(req, res, async () => {
     try {
       const store = await readStore();
