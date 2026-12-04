@@ -123,8 +123,11 @@ const apiLimiter = rateLimit({
   limit: 300,
   standardHeaders: "draft-7",
   legacyHeaders: false,
-  // Keep the subscription's secret-protected endpoint out of this shared-IP limiter:
-  // all proxy requests originate from Railway's egress and would throttle every customer.
+  // Use the edge-forwarded visitor IP when Cloudflare supplies the visitor identity.
+  // This prevents all visitors behind the Worker from sharing one Railway egress bucket.
+  keyGenerator: req => crypto.createHash("sha256")
+    .update(requestClientIp(req) || req.ip || "unknown")
+    .digest("hex").slice(0, 32),
   skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/") || req.path.startsWith("/private/subscription-config/"),
   message: { error: "طلبات كثيرة من هذا الاتصال. حاول بعد قليل." }
 });
