@@ -1679,6 +1679,26 @@ app.delete("/api/private/security/bans/:id", siteProxyGate, async (req, res) => 
   res.json({ ok: true, ip: result.ip });
 });
 
+const KEY_EXPIRED_CUSTOM_MESSAGE = "Votre clé a expiré. Veuillez en acheter une nouvelle ⛔";
+
+function applyKeyExpiredMessage(key, actorId) {
+  if (key.banReason === "subscription_distribution") {
+    return { error: "هذا المفتاح محظور بسبب مشاركة الاشتراك ولا يمكن تغيير سبب الحظر بهذه العملية." };
+  }
+  // Migrate keys affected by the previous security-button implementation.
+  if (key.banReason === "security_admin_ban") {
+    key.isActive = true;
+    delete key.banReason;
+    delete key.bannedAt;
+    delete key.securityBanReason;
+  }
+  key.accessMessageBlocked = true;
+  key.accessMessage = KEY_EXPIRED_CUSTOM_MESSAGE;
+  key.accessMessageSetAt = new Date().toISOString();
+  key.accessMessageSetBy = String(actorId || "admin");
+  return { key };
+}
+
 app.get("/api/admin/security/attacks", requireAuth("admin"), securityLimiter, async (req, res) => {
   const store = await readStore();
   const limit = Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 100));
@@ -1699,27 +1719,26 @@ app.post("/api/admin/security/attacks/:id/ban-key", requireAuth("admin"), securi
       if (!key && attack.keyFingerprint) {
         key = store.keys.find(item => sha256(normalizeLicenseCode(item.code)).slice(0, 20) === attack.keyFingerprint);
       }
-      if (!key) return { error: "لا يوجد مفتاح معروف مرتبط بهذا الحدث؛ لا يمكن تعطيل مفتاح غير مسجل." };
-      key.isActive = false;
-      key.banReason = "security_admin_ban";
-      key.bannedAt = new Date().toISOString();
-      key.securityBanReason = "تعطيل من تنبيه أمني عبر Telegram";
-      attack.keyBannedAt = key.bannedAt;
-      attack.keyBanId = key.id;
+      if (!key) return { error: "لا يوجد مفتاح معروف مرتبط بهذا الحدث." };
+      const applied = applyKeyExpiredMessage(key, req.auth.sub);
+      if (applied.error) return applied;
+      attack.expiryMessageSetAt = key.accessMessageSetAt;
+      attack.expiryMessageKeyId = key.id;
       const reseller = key.resellerId ? store.resellers.find(item => item.id === key.resellerId) : null;
-      return { id: key.id, code: key.code, owner: reseller?.label || "الإدارة", bannedAt: key.bannedAt };
+      return { id: key.id, code: key.code, owner: reseller?.label || "الإدارة", accessMessage: key.accessMessage, isActive: key.isActive !== false };
     });
     if (!result) return res.status(404).json({ error: "سجل التنبيه غير موجود." });
     if (result.error) return res.status(409).json({ error: result.error });
     await recordSecurityEvent({
       actorRole: "admin", actorId: req.auth.sub,
-      eventType: "key_disabled", targetType: "key", targetId: result.id,
-      metadata: { keySuffix: String(result.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4), reason: "security_admin_ban" },
+      eventType: "key_expiry_message_set", targetType: "key", targetId: result.id,
+      metadata: { keySuffix: String(result.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4), reason: "custom_expired_message" },
       notify: false
     });
     return res.json({
       ok: true, keyId: result.id, code: result.code, owner: result.owner,
-      message: "تم تعطيل المفتاح ومنع استخدامه."
+      isActive: result.isActive, message: "تم ربط المفتاح برسالة انتهاء الصلاحية دون تغيير حالة تفعيله.",
+      accessMessage: result.accessMessage
     });
   } catch (error) { next(error); }
 });
@@ -2436,13 +2455,45 @@ app.patch("/api/admin/keys/:id", requireAuth("admin"), async (req, res) => {
     const key = store.keys.find(item => item.id === req.params.id);
     if (!key) return null;
     if (devices !== undefined) key.devices = 1;
-    if (isActive !== undefined) key.isActive = isActive;
+    if (isActive !== undefined) {
+      key.isActive = isActive;
+      if (isActive === true) {
+        delete key.accessMessageBlocked;
+        delete key.accessMessage;
+        delete key.accessMessageSetAt;
+        delete key.accessMessageSetBy;
+        if (key.banReason === "security_admin_ban") {
+          delete key.banReason;
+          delete key.bannedAt;
+          delete key.securityBanReason;
+        }
+      }
+    }
     if (expiresAt !== undefined) key.expiresAt = new Date(expiresAt).toISOString();
     return key;
   });
   if (!updated) return res.status(404).json({ error: "المفتاح غير موجود." });
   if (updated.conflict) return res.status(409).json({ error: "عدد الأجهزة أقل من عدد الأجهزة المستخدمة حالياً." });
   res.json({ key: updated });
+});
+
+app.post("/api/admin/keys/:id/expired-message", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const result = await mutateStore(store => {
+    const key = store.keys.find(item => item.id === req.params.id);
+    if (!key) return null;
+    return applyKeyExpiredMessage(key, req.auth.sub);
+  });
+  if (!result) return res.status(404).json({ error: "المفتاح غير موجود." });
+  if (result.error) return res.status(409).json({ error: result.error });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub,
+    eventType: "key_expiry_message_set", targetType: "key", targetId: req.params.id,
+    metadata: { keySuffix: String(result.key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4), reason: "custom_expired_message" }
+  });
+  res.json({
+    ok: true, key: result.key, isActive: result.key.isActive !== false,
+    message: "تم إظهار رسالة انتهاء الصلاحية لهذا المفتاح دون تعطيله."
+  });
 });
 
 app.post("/api/admin/keys/:id/reset", requireAuth("admin"), async (req, res) => {
@@ -2578,6 +2629,10 @@ app.post("/api/check", verifyLimiter, siteIpGate, async (req, res) => {
   const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
   if (!key) return res.json({ valid: false, reason: "code_not_found" });
   if (key.banReason === "subscription_distribution") return res.json({ valid: false, reason: "subscription_distribution_banned" });
+  if (key.accessMessageBlocked === true) return res.json({
+    valid: false, reason: "custom_access_message",
+    message: key.accessMessage || KEY_EXPIRED_CUSTOM_MESSAGE
+  });
   if (key.isActive === false) return res.json({ valid: false, reason: "code_disabled" });
   if (key.expiresAt && new Date(key.expiresAt).getTime() <= Date.now()) return res.json({ valid: false, reason: "code_expired" });
   return res.json({ valid: true, expires_at: key.expiresAt || null, started: Boolean(key.expiresAt), created_at: key.createdAt, max_devices: key.devices });
@@ -2648,6 +2703,12 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     if (!activation) return { status: "not_found" };
     const key = store.keys.find(item => item.id === activation.keyId);
     if (!key) return { status: "not_found" };
+    if (key.accessMessageBlocked === true) {
+      return {
+        status: "custom_access_message",
+        message: key.accessMessage || KEY_EXPIRED_CUSTOM_MESSAGE
+      };
+    }
     if (key.banReason === "subscription_distribution") return { status: "distribution_banned" };
     if (key.isActive === false || !key.expiresAt || Date.parse(key.expiresAt) <= Date.now()) {
       return { status: "expired" };
@@ -2693,6 +2754,12 @@ app.get("/api/private/subscription/:token", async (req, res) => {
   }
 
   if (decision.status === "not_found") return res.status(404).json({ ok: false, not_found: true });
+  if (decision.status === "custom_access_message") {
+    return res.status(423).json({
+      ok: false, banned: true, reason: "custom_access_message",
+      message: decision.message || KEY_EXPIRED_CUSTOM_MESSAGE
+    });
+  }
   if (decision.status === "distribution_banned") {
     return res.status(423).json({ ok: false, banned: true, reason: "subscription_distribution" });
   }
@@ -2725,6 +2792,10 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
     if (store.settings.maintenance.client) return { valid: false, reason: "maintenance" };
     const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
     if (!key) return { valid: false, reason: "code_not_found" };
+    if (key.accessMessageBlocked === true) return {
+      valid: false, reason: "custom_access_message",
+      message: key.accessMessage || KEY_EXPIRED_CUSTOM_MESSAGE
+    };
     if (key.banReason === "subscription_distribution") return { valid: false, reason: "subscription_distribution_banned" };
     if (key.isActive === false) return { valid: false, reason: "code_disabled" };
     if (key.expiresAt && new Date(key.expiresAt).getTime() <= Date.now()) return { valid: false, reason: "code_expired" };
