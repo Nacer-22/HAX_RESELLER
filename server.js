@@ -1368,6 +1368,53 @@ app.get("/api/admin/site/bans", requireAuth("admin"), securityLimiter, async (_r
   res.json({ bans });
 });
 
+app.get("/api/admin/site/blocked-devices", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const store = await readStore();
+  const activeBans = store.siteBans.filter(isActiveSiteBan);
+  const devices = activeBans.map(ban => {
+    const visitor = store.siteVisitors.find(item =>
+      (ban.visitorHash && item.visitorHash === ban.visitorHash) ||
+      (ban.ip && item.ip === ban.ip)
+    ) || null;
+    const attack = store.securityAttacks.find(item =>
+      (ban.ip && item.ip === ban.ip) ||
+      (ban.visitorHash && item.visitorHash && item.visitorHash === ban.visitorHash)
+    ) || null;
+    const fingerprint = String(attack?.keyFingerprint || "");
+    const matchedKey = fingerprint
+      ? store.keys.find(key => sha256(String(key.code || "")).slice(0, 20) === fingerprint)
+      : null;
+    const deviceName = String(
+      attack?.deviceModel ||
+      (visitor ? inferDeviceFromUserAgent(visitor.userAgent) : "") ||
+      "جهاز غير معروف"
+    ).slice(0, 100);
+    const platform = String(
+      attack?.platform ||
+      (visitor ? ((String(visitor.userAgent || "").match(/Android|iPhone|iPad|Windows|Mac OS|Linux/i) || [])[0] || "") : "")
+    ).slice(0, 50);
+    const reseller = matchedKey ? store.resellers.find(item => item.id === matchedKey.resellerId) : null;
+    return {
+      banId: ban.id,
+      ip: ban.ip || visitor?.ip || attack?.ip || "",
+      deviceName,
+      platform,
+      userAgent: String(attack?.userAgent || visitor?.userAgent || "").slice(0, 180),
+      code: matchedKey ? matchedKey.code : "",
+      codeOwner: matchedKey ? (reseller?.label || "الإدارة") : "",
+      codeStatus: matchedKey ? (matchedKey.isActive === false ? "STOPPED" : licenseStatus(matchedKey).status) : "",
+      reason: ban.reason || "حظر أمني",
+      createdAt: ban.createdAt || "",
+      bannedAt: ban.createdAt || "",
+      expiresAt: ban.expiresAt || null,
+      visitorSeenAt: visitor?.lastSeenAt || null,
+      attackAt: attack?.at || null
+    };
+  }).sort((a, b) => Date.parse(b.bannedAt || "") - Date.parse(a.bannedAt || ""));
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ devices });
+});
+
 app.post("/api/admin/site/bans", requireAuth("admin"), securityLimiter, async (req, res) => {
   const ip = String(req.body?.ip || "").trim();
   const reason = String(req.body?.reason || "حظر إداري").replace(/[<>\\u0000-\\u001f]/g, "").trim().slice(0, 200);
