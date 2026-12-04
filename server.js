@@ -942,6 +942,15 @@ function siteProxyGate(req, res, next) {
   next();
 }
 
+function siteAccessGate(req, res, next) {
+  // Preserve the authenticated HAX_PASSWORD service bridge when it is configured.
+  // Cloudflare's public website uses the no-secret visitor-header path instead.
+  if (siteProxySecretMatches(req.get("x-hax-proxy-secret"))) {
+    return siteProxyGate(req, res, next);
+  }
+  return publicSiteProxyGate(req, res, next);
+}
+
 async function siteIpGate(req, res, next) {
   // Accept either the legacy shared-secret proxy or Cloudflare's public visitor headers.
   // Public visitor headers are not cryptographically authenticated; administrative
@@ -1623,7 +1632,7 @@ app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async
   res.json({ visitors });
 });
 
-app.get("/api/private/security/access", publicSiteProxyGate, async (req, res, next) => {
+app.get("/api/private/security/access", siteAccessGate, async (req, res, next) => {
   try {
     const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
     res.setHeader("Cache-Control", "no-store");
