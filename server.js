@@ -393,7 +393,7 @@ async function sendTelegramSecurityAlert(record) {
   }
   if (key?.id) {
     inlineKeyboard.push([{
-      text: "🔑 تعطيل المفتاح نهائياً",
+      text: "⛔ إظهار رسالة انتهاء المفتاح",
       callback_data: "admin:key:disable:" + key.id
     }]);
   }
