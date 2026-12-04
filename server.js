@@ -723,7 +723,11 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
       referrer: String(req.get("referer") || "").slice(0, 240),
       clientType: detection.clientType, keySuffix: detection.keySuffix || "",
       keyFingerprint: detection.keyFingerprint || "",
-      attemptedKey: matchedKey ? String(matchedKey.code) : attemptedKey,
+      // Store the complete value only when it is a real issued key.
+      // Unrecognized submissions are represented by their non-secret suffix.
+      attemptedKey: matchedKey
+        ? String(matchedKey.code)
+        : (attemptedKey ? "مفتاح غير مسجل ••••" + String(detection.keySuffix || "").slice(-4) : ""),
       keyOwner: matchedKey ? (reseller?.label || "الإدارة") : "",
       registeredDeviceModel: String(activation?.deviceModel || "").slice(0, 100),
       registeredDevicePlatform: String(activation?.devicePlatform || "").slice(0, 50),
