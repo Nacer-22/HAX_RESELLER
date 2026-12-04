@@ -652,21 +652,25 @@ function classifySecurityRequest(req) {
 
 async function sendAttackTelegramAlert(record) {
   if (!telegramConfigured()) return false;
-  const cooldownKey = "attack:" + sha256(record.ip || "unknown").slice(0, 16);
+  const cooldownKey = "attack:" + sha256(record.ip || "unknown").slice(0, 16) + ":" +
+    String(record.category || "event") + ":" +
+    String(record.keyFingerprint || record.visitorHash || record.id || "none").slice(0, 32);
   const now = Date.now();
   if (now - (telegramCooldowns.get(cooldownKey) || 0) < 5 * 60 * 1000) return false;
   telegramCooldowns.set(cooldownKey, now);
   const message = [
     "🚨 HAX_NON_ROOT · إنذار أمني",
-    "التصنيف: " + String(record.category || "غير معروف"),
+    "التصنيف: " + String(record.category === "site_visit" ? "زيارة موقع جديدة" :
+      (record.category === "key_activated" ? "تفعيل مفتاح جديد" : (record.category || "غير معروف"))),
     "الخطورة: " + String(record.severity || "غير معروف"),
     "IP: " + String(record.ip || "غير معروف"),
-    "الطلب: " + String(record.method || "GET") + " " + String(record.route || "/").slice(0, 100),
-    "الجهاز/المتصفح: " + String(record.userAgent || "غير معروف").slice(0, 130),
+    "الصفحة/الطلب: " + String(record.method || "GET") + " " + String(record.route || "/").slice(0, 140),
+    "اسم الجهاز: " + String(record.deviceModel || "غير متاح"),
+    "المتصفح: " + String(record.userAgent || "غير معروف").slice(0, 160),
     "النظام: " + String(record.platform || "غير معروف") + (record.deviceModel ? " · " + String(record.deviceModel) : ""),
     "الاسم المدخل: " + String(record.attemptedUsername || "—"),
-    "المفتاح الكامل: " + String(record.attemptedKey || "لم يُرسل مفتاح"),
-    "مالك المفتاح: " + String(record.keyOwner || "غير معروف / غير مسجل"),
+    "المفتاح الكامل: " + String(record.attemptedKey || "لم يُدخل مفتاحاً أثناء هذه الزيارة"),
+    "مالك المفتاح: " + String(record.keyOwner || "غير مرتبط بمفتاح معروف"),
     "الجهاز المسجل على المفتاح: " + String(record.registeredDeviceModel || "غير متاح — لم يُعثر على تفعيل مسجل"),
     "جهاز المحاولة: " + String(record.deviceModel || "غير معروف") +
       (record.platform ? " · " + String(record.platform) : ""),
@@ -682,10 +686,16 @@ async function sendAttackTelegramAlert(record) {
       body: JSON.stringify({
         chat_id, text: message, disable_web_page_preview: true,
         ...(net.isIP(String(record.ip || "")) ? {
-          reply_markup: { inline_keyboard: [[{
-            text: "🚫 حظر IP نهائياً",
-            callback_data: "admin:site:banattack:" + String(record.id || "")
-          }]] }
+          reply_markup: { inline_keyboard: [
+            [{
+              text: "🚫 حظر IP نهائياً",
+              callback_data: "admin:site:banattack:" + String(record.id || "")
+            }],
+            ...(record.matchedKeyId ? [[{
+              text: "🔑 تعطيل هذا المفتاح نهائياً",
+              callback_data: "admin:site:banattackkey:" + String(record.id || "")
+            }]] : [])
+          ] }
         } : {})
       }),
       signal: AbortSignal.timeout(5000) }
@@ -693,7 +703,7 @@ async function sendAttackTelegramAlert(record) {
   return results.some(result => result.status === "fulfilled" && result.value.ok);
 }
 
-async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RESELLER") {
+async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RESELLER", options = {}) {
   const ip = String(req.haxClientIp || requestClientIp(req) || "");
   if (!ip) return null;
   const visitorHash = req.haxVisitorHash || null;
@@ -728,6 +738,7 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
       attemptedKey: matchedKey
         ? String(matchedKey.code)
         : (attemptedKey ? "مفتاح غير مسجل ••••" + String(detection.keySuffix || "").slice(-4) : ""),
+      matchedKeyId: matchedKey?.id || "",
       keyOwner: matchedKey ? (reseller?.label || "الإدارة") : "",
       registeredDeviceModel: String(activation?.deviceModel || "").slice(0, 100),
       registeredDevicePlatform: String(activation?.devicePlatform || "").slice(0, 50),
@@ -764,7 +775,7 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
       event.autoBanned = true;
       event.banExpiresAt = null;
     }
-    return { event, shouldAlert: detection.severity === "critical" || Boolean(ban) };
+    return { event, shouldAlert: options.forceAlert === true || detection.severity === "critical" || Boolean(ban) };
   });
   if (record.shouldAlert) sendAttackTelegramAlert(record.event).catch(() => {});
   return record.event;
@@ -1338,7 +1349,13 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
     }
     const visitorHash = sha256(visitorId);
     const now = new Date().toISOString();
+    const nowMs = Date.now();
     const userAgent = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
+    const deviceModel = inferDeviceFromUserAgent(userAgent);
+    const platform = String(
+      req.get("x-hax-client-platform") || req.get("sec-ch-ua-platform") ||
+      ((userAgent.match(/Android|Windows|iPhone|iPad|Mac OS|Linux/i) || ["غير معروف"])[0])
+    ).replace(/["<>]/g, "").slice(0, 60);
     const page = String(req.get("x-hax-page") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
     const referrer = String(req.get("referer") || "").slice(0, 300);
 
@@ -1359,25 +1376,32 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
       const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
         (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
       if (ban) return { blocked: true, reason: "site_ip_banned" };
+
       let visitor = store.siteVisitors.find(item => item.visitorHash === visitorHash);
+      const isNewVisitor = !visitor;
+      const previousIp = String(visitor?.ip || "");
+      const previousSeen = Date.parse(visitor?.lastSeenAt || "");
+      const isNewSession = !visitor || !Number.isFinite(previousSeen) || nowMs - previousSeen >= 30 * 60 * 1000;
+      const ipChanged = Boolean(visitor && previousIp && previousIp !== req.haxSiteIp);
+
       if (!visitor) {
         visitor = {
           id: newId(), visitorHash, ip: req.haxSiteIp,
           firstSeenAt: now, lastSeenAt: now, visitCount: 1,
-          userAgent, page, referrer
+          userAgent, deviceModel, platform, page, referrer
         };
         store.siteVisitors.unshift(visitor);
       } else {
-        const previous = Date.parse(visitor.lastSeenAt || "");
-        if (!Number.isFinite(previous) || Date.now() - previous >= 30 * 60 * 1000) {
-          visitor.visitCount = Math.min(1000000, Number(visitor.visitCount || 0) + 1);
-        }
+        if (isNewSession) visitor.visitCount = Math.min(1000000, Number(visitor.visitCount || 0) + 1);
         visitor.ip = req.haxSiteIp;
         visitor.lastSeenAt = now;
         visitor.userAgent = userAgent || visitor.userAgent;
+        visitor.deviceModel = deviceModel || visitor.deviceModel;
+        visitor.platform = platform || visitor.platform;
         visitor.page = page || visitor.page;
         visitor.referrer = referrer || visitor.referrer;
       }
+
       if (vpn.checked) {
         visitor.vpnDetected = vpn.isVpn === true;
         visitor.vpnVerdict = String(vpn.verdict || "unknown").slice(0, 40);
@@ -1385,6 +1409,7 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
         visitor.vpnProvider = String(vpn.provider || "").slice(0, 100);
         visitor.vpnCheckedAt = now;
       }
+
       if (vpn.isVpn) {
         const recentEvent = store.securityAttacks.find(item =>
           item.category === "vpn_detected" && item.ip === req.haxSiteIp &&
@@ -1395,30 +1420,66 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
             id: newId(), at: now, ip: req.haxSiteIp, source: "Nacer_Website",
             category: "vpn_detected", severity: "high",
             indicators: (vpn.signals || ["vpn_ip_intelligence"]).slice(0, 8),
-            method: "GET", route: "/api/public/site/visit", statusCode: 403,
-            userAgent, deviceModel: inferDeviceFromUserAgent(userAgent),
-            platform: String(req.get("x-hax-client-platform") || req.get("sec-ch-ua-platform") || "").replace(/[\\"<>]/g, "").slice(0, 60),
-            origin: String(req.get("origin") || "").slice(0, 180),
+            method: "GET", route: page, statusCode: 403,
+            userAgent, deviceModel, platform, origin: String(req.get("origin") || "").slice(0, 180),
             referrer, clientType: "browser_or_unknown", keySuffix: "",
-            keyFingerprint: "", attemptedUsername: "",
-            vpnVerdict: String(vpn.verdict || "vpn_detected"),
-            vpnScore: Number(vpn.score || 0), vpnProvider: String(vpn.provider || "").slice(0, 100)
+            keyFingerprint: "", attemptedUsername: ""
           });
-          store.securityAttacks = store.securityAttacks.slice(0, 20000);
         }
       }
+
+      // Associate visits with a key only through this browser's private visitor-cookie hash.
+      const activation = store.activations.find(item => item.visitorHash === visitorHash) || null;
+      const key = activation ? store.keys.find(item => item.id === activation.keyId) : null;
+      const reseller = key?.resellerId ? store.resellers.find(item => item.id === key.resellerId) : null;
+
+      let visitEvent = null;
+      if (isNewVisitor || isNewSession || ipChanged) {
+        visitEvent = {
+          id: newId(), at: now, ip: req.haxSiteIp, source: "Nacer_Website",
+          category: "site_visit", severity: "info",
+          indicators: [
+            ...(isNewVisitor ? ["first_seen_device"] : []),
+            ...(isNewSession ? ["new_visit_session"] : []),
+            ...(ipChanged ? ["visitor_ip_changed"] : []),
+            ...(vpn.isVpn ? ["vpn_detected"] : [])
+          ],
+          method: "GET", route: page, statusCode: vpn.isVpn ? 403 : 200,
+          userAgent, deviceModel, platform,
+          origin: String(req.get("origin") || "").slice(0, 180), referrer,
+          clientType: "browser_or_unknown",
+          keySuffix: key ? String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase() : "",
+          keyFingerprint: key ? sha256(normalizeLicenseCode(key.code)).slice(0, 20) : "",
+          attemptedKey: key ? String(key.code) : "",
+          matchedKeyId: key?.id || "",
+          keyOwner: key ? (reseller?.label || "الإدارة") : "",
+          registeredDeviceModel: String(activation?.deviceModel || "").slice(0, 100),
+          registeredDevicePlatform: String(activation?.devicePlatform || "").slice(0, 50),
+          attemptedUsername: "",
+          visitorHash,
+          visitCount: visitor.visitCount,
+          vpnDetected: vpn.isVpn === true,
+          vpnVerdict: String(vpn.verdict || "not_checked")
+        };
+        store.securityAttacks.unshift(visitEvent);
+      }
+
       store.siteVisitors = store.siteVisitors.slice(0, 10000);
+      store.securityAttacks = store.securityAttacks.slice(0, 20000);
       return {
         blocked: false, vpnBlocked: vpn.isVpn === true,
-        visitorId: visitor.id, visitCount: visitor.visitCount
+        visitorId: visitor.id, visitCount: visitor.visitCount,
+        visitEvent
       };
     });
+
     if (result.blocked) {
       return res.status(403).json({
         blocked: true, reason: "site_ip_banned",
         error: "هذا العنوان محظور مسبقاً من موقع HAX_NON_ROOT. إيقاف VPN لا يرفع الحظر الأصلي."
       });
     }
+    if (result.visitEvent) sendAttackTelegramAlert(result.visitEvent).catch(() => {});
     if (result.vpnBlocked) {
       return res.status(403).json({
         blocked: true, reason: "vpn_required", error: VPN_BLOCK_MESSAGE,
@@ -1592,6 +1653,42 @@ app.get("/api/admin/security/attacks", requireAuth("admin"), securityLimiter, as
     ...item, banned: store.siteBans.some(ban => isActiveSiteBan(ban) && ban.ip === item.ip)
   }));
   res.json({ attacks, total: store.securityAttacks.length });
+});
+
+app.post("/api/admin/security/attacks/:id/ban-key", requireAuth("admin"), securityLimiter, async (req, res, next) => {
+  try {
+    const result = await mutateStore(store => {
+      const attack = store.securityAttacks.find(item => item.id === req.params.id);
+      if (!attack) return null;
+      let key = attack.matchedKeyId
+        ? store.keys.find(item => item.id === attack.matchedKeyId)
+        : null;
+      if (!key && attack.keyFingerprint) {
+        key = store.keys.find(item => sha256(normalizeLicenseCode(item.code)).slice(0, 20) === attack.keyFingerprint);
+      }
+      if (!key) return { error: "لا يوجد مفتاح معروف مرتبط بهذا الحدث؛ لا يمكن تعطيل مفتاح غير مسجل." };
+      key.isActive = false;
+      key.banReason = "security_admin_ban";
+      key.bannedAt = new Date().toISOString();
+      key.securityBanReason = "تعطيل من تنبيه أمني عبر Telegram";
+      attack.keyBannedAt = key.bannedAt;
+      attack.keyBanId = key.id;
+      const reseller = key.resellerId ? store.resellers.find(item => item.id === key.resellerId) : null;
+      return { id: key.id, code: key.code, owner: reseller?.label || "الإدارة", bannedAt: key.bannedAt };
+    });
+    if (!result) return res.status(404).json({ error: "سجل التنبيه غير موجود." });
+    if (result.error) return res.status(409).json({ error: result.error });
+    await recordSecurityEvent({
+      actorRole: "admin", actorId: req.auth.sub,
+      eventType: "key_disabled", targetType: "key", targetId: result.id,
+      metadata: { keySuffix: String(result.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4), reason: "security_admin_ban" },
+      notify: false
+    });
+    return res.json({
+      ok: true, keyId: result.id, code: result.code, owner: result.owner,
+      message: "تم تعطيل المفتاح ومنع استخدامه."
+    });
+  } catch (error) { next(error); }
 });
 
 app.post("/api/admin/security/attacks/:id/ban", requireAuth("admin"), securityLimiter, async (req, res, next) => {
@@ -2606,6 +2703,8 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
     if (activation) {
       if (deviceModel !== "الموديل غير متاح") activation.deviceModel = deviceModel;
       if (devicePlatform) activation.devicePlatform = devicePlatform;
+      activation.visitorHash = req.haxVisitorHash || activation.visitorHash || null;
+      activation.lastIp = req.haxSiteIp || requestClientIp(req) || activation.lastIp || "";
     } else {
       const alreadyBound = store.activations.find(item => item.keyId === key.id);
       if (alreadyBound) {
@@ -2617,6 +2716,8 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
       }
       activation = {
         id: newId(), keyId: key.id, deviceId, deviceModel, devicePlatform,
+        visitorHash: req.haxVisitorHash || null,
+        lastIp: req.haxSiteIp || requestClientIp(req) || "",
         activatedAt: new Date().toISOString()
       };
       store.activations.push(activation);
@@ -2657,6 +2758,13 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
       actorRole: "client", eventType: "key_activated", targetType: "key", targetId: result.auditKeyId,
       metadata: { keySuffix: result.auditKeySuffix, deviceModel, platform: devicePlatform }
     });
+    await recordSecurityAttack(req, {
+      category: "key_activated", severity: "info",
+      indicators: ["new_key_activation"], clientType: "browser_or_unknown",
+      keySuffix: result.auditKeySuffix,
+      keyFingerprint: sha256(normalizeLicenseCode(code)).slice(0, 20),
+      attemptedKey: code, deviceModel, username: ""
+    }, 200, "Nacer_Website", { forceAlert: true });
   }
   let happUrl = result.happ_url;
   if (!happUrl || !happUrl.startsWith("happ://crypt5/")) {
