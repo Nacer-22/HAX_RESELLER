@@ -943,14 +943,14 @@ function siteProxyGate(req, res, next) {
 }
 
 async function siteIpGate(req, res, next) {
-  // Legacy requests without edge visitor headers remain compatible.
-  // Cloudflare Pages sends visitor ID and client IP; this mode no longer needs a shared secret.
-  const proxySecret = req.get("x-hax-proxy-secret");
-  if (proxySecret) return siteProxyGate(req, res, async () => {
-    // Retain the legacy authenticated path when an existing proxy secret is supplied.
-  });
-  if (!hasPublicSiteProxyHeaders(req)) return next();
-  return publicSiteProxyGate(req, res, async () => {
+  // Accept either the legacy shared-secret proxy or Cloudflare's public visitor headers.
+  // Public visitor headers are not cryptographically authenticated; administrative
+  // security-management routes continue to use the secret-protected siteProxyGate.
+  const hasLegacySecret = Boolean(req.get("x-hax-proxy-secret"));
+  if (!hasLegacySecret && !hasPublicSiteProxyHeaders(req)) return next();
+  const gate = hasLegacySecret ? siteProxyGate : publicSiteProxyGate;
+
+  return gate(req, res, async () => {
     try {
       const store = await readStore();
       const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
