@@ -502,6 +502,30 @@ function isActiveSiteBan(ban) {
   return !Number.isFinite(expiresAt) || expiresAt > Date.now();
 }
 
+const SITE_BANNED_ACCESS_MESSAGE = "You are banned fake you🖕";
+
+function isSiteBanMatch(store, ip, visitorHash = null) {
+  const normalizedIp = String(ip || "").trim();
+  const normalizedVisitorHash = String(visitorHash || "");
+  return store.siteBans.some(ban => isActiveSiteBan(ban) && (
+    (net.isIP(normalizedIp) && String(ban.ip || "").trim() === normalizedIp) ||
+    (normalizedVisitorHash && (
+      String(ban.visitorHash || "") === normalizedVisitorHash ||
+      (Array.isArray(ban.visitorHashes) && ban.visitorHashes.includes(normalizedVisitorHash))
+    ))
+  ));
+}
+
+function isActivationSiteBanned(store, activation) {
+  if (!activation) return false;
+  return isSiteBanMatch(store, activation.lastIp, activation.visitorHash);
+}
+
+function isRequestSiteBanned(store, req) {
+  const ip = req.haxSiteIp || req.haxClientIp || requestClientIp(req);
+  return isSiteBanMatch(store, ip, req.haxVisitorHash);
+}
+
 function requestClientIp(req) {
   const forwardedIp = String(req.get("x-hax-client-ip") || "").trim();
   if (siteProxySecretMatches(req.get("x-hax-proxy-secret")) && net.isIP(forwardedIp)) return forwardedIp;
@@ -817,8 +841,7 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
 async function isClientBlocked(ip, visitorHash = null) {
   if (!ip) return false;
   const store = await readStore();
-  return store.siteBans.some(item => isActiveSiteBan(item) &&
-    (item.ip === ip || (visitorHash && item.visitorHash === visitorHash)));
+  return isSiteBanMatch(store, ip, visitorHash);
 }
 
 app.use(async (req, res, next) => {
@@ -2625,9 +2648,16 @@ app.post("/api/check", verifyLimiter, siteIpGate, async (req, res) => {
   const code = normalizeLicenseCode(req.body?.code);
   if (!isSupportedLicenseCode(code)) return res.json({ valid: false, reason: "invalid_format" });
   const store = await readStore();
+  if (isRequestSiteBanned(store, req)) {
+    return res.json({ valid: false, reason: "user_banned", message: SITE_BANNED_ACCESS_MESSAGE });
+  }
   if (store.settings.maintenance.client) return res.json({ valid: false, reason: "maintenance" });
   const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
   if (!key) return res.json({ valid: false, reason: "code_not_found" });
+  const existingActivation = store.activations.find(item => item.keyId === key.id);
+  if (isActivationSiteBanned(store, existingActivation)) {
+    return res.json({ valid: false, reason: "user_banned", message: SITE_BANNED_ACCESS_MESSAGE });
+  }
   if (key.banReason === "subscription_distribution") return res.json({ valid: false, reason: "subscription_distribution_banned" });
   if (key.accessMessageBlocked === true) return res.json({
     valid: false, reason: "custom_access_message",
@@ -2709,13 +2739,10 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     const subscriptionClientIp = String(req.get("x-hax-client-ip") || "").trim();
     const activationIp = String(activation.lastIp || "").trim();
     const activationVisitorHash = String(activation.visitorHash || "");
-    if (store.siteBans.some(ban =>
-      isActiveSiteBan(ban) && (
-        (net.isIP(subscriptionClientIp) && ban.ip === subscriptionClientIp) ||
-        (net.isIP(activationIp) && ban.ip === activationIp) ||
-        (activationVisitorHash && ban.visitorHash === activationVisitorHash)
-      )
-    )) {
+    if (
+      isSiteBanMatch(store, subscriptionClientIp, activationVisitorHash) ||
+      isSiteBanMatch(store, activationIp, activationVisitorHash)
+    ) {
       return { status: "user_banned", banType: "site_ip_or_device" };
     }
 
@@ -2816,6 +2843,10 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
     if (store.settings.maintenance.client) return { valid: false, reason: "maintenance" };
     const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
     if (!key) return { valid: false, reason: "code_not_found" };
+    const existingActivation = store.activations.find(item => item.keyId === key.id);
+    if (isRequestSiteBanned(store, req) || isActivationSiteBanned(store, existingActivation)) {
+      return { valid: false, reason: "user_banned", message: SITE_BANNED_ACCESS_MESSAGE };
+    }
     if (key.accessMessageBlocked === true) return {
       valid: false, reason: "custom_access_message",
       message: key.accessMessage || KEY_EXPIRED_CUSTOM_MESSAGE
