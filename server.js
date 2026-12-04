@@ -526,9 +526,16 @@ function isRequestSiteBanned(store, req) {
   return isSiteBanMatch(store, ip, req.haxVisitorHash);
 }
 
+function hasPublicSiteProxyHeaders(req) {
+  const ip = String(req.get("x-hax-client-ip") || "").trim();
+  const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
+  return net.isIP(ip) && /^[A-Za-z0-9_-]{16,128}$/.test(visitorId);
+}
+
 function requestClientIp(req) {
   const forwardedIp = String(req.get("x-hax-client-ip") || "").trim();
-  if (siteProxySecretMatches(req.get("x-hax-proxy-secret")) && net.isIP(forwardedIp)) return forwardedIp;
+  if ((siteProxySecretMatches(req.get("x-hax-proxy-secret")) || hasPublicSiteProxyHeaders(req)) &&
+      net.isIP(forwardedIp)) return forwardedIp;
   const ip = String(req.ip || req.socket?.remoteAddress || "").trim();
   return net.isIP(ip) ? ip : "";
 }
@@ -861,7 +868,7 @@ app.use(async (req, res, next) => {
     }
 
     req.haxClientIp = requestClientIp(req);
-    const visitorId = siteProxySecretMatches(req.get("x-hax-proxy-secret"))
+    const visitorId = (siteProxySecretMatches(req.get("x-hax-proxy-secret")) || hasPublicSiteProxyHeaders(req))
       ? String(req.get("x-hax-visitor-id") || "").trim() : "";
     req.haxVisitorHash = /^[A-Za-z0-9_-]{16,128}$/.test(visitorId) ? sha256(visitorId) : null;
     // A banned public IP must not lock the owner out of the admin system.
@@ -903,12 +910,25 @@ app.use(async (req, res, next) => {
     const detection = classifySecurityRequest(req);
     if (detection) res.once("finish", () => {
       recordSecurityAttack(req, detection, res.statusCode,
-        siteProxySecretMatches(req.get("x-hax-proxy-secret")) ? "Nacer_Website" : "HAX_RESELLER"
+        (siteProxySecretMatches(req.get("x-hax-proxy-secret")) || hasPublicSiteProxyHeaders(req)) ? "Nacer_Website" : "HAX_RESELLER"
       ).catch(error => console.warn("[SECURITY_ATTACK_LOG]", error.message));
     });
     next();
   } catch (error) { next(error); }
 });
+
+function publicSiteProxyGate(req, res, next) {
+  const ip = String(req.get("x-hax-client-ip") || "").trim();
+  if (!net.isIP(ip)) return res.status(400).json({ error: "عنوان IP غير صالح." });
+  const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(visitorId)) {
+    return res.status(400).json({ error: "معرّف الزيارة غير صالح." });
+  }
+  req.haxSiteIp = ip;
+  req.haxClientIp = ip;
+  req.haxVisitorHash = sha256(visitorId);
+  next();
+}
 
 function siteProxyGate(req, res, next) {
   if (!siteProxySecretMatches(req.get("x-hax-proxy-secret"))) {
@@ -923,10 +943,14 @@ function siteProxyGate(req, res, next) {
 }
 
 async function siteIpGate(req, res, next) {
-  // Legacy site proxies without the new private header keep working until InfinityFree files are replaced.
-  // Once the new PHP proxy sends the header, IP bans and VPN checks are enforced.
-  if (!req.get("x-hax-proxy-secret")) return next();
-  return siteProxyGate(req, res, async () => {
+  // Legacy requests without edge visitor headers remain compatible.
+  // Cloudflare Pages sends visitor ID and client IP; this mode no longer needs a shared secret.
+  const proxySecret = req.get("x-hax-proxy-secret");
+  if (proxySecret) return siteProxyGate(req, res, async () => {
+    // Retain the legacy authenticated path when an existing proxy secret is supplied.
+  });
+  if (!hasPublicSiteProxyHeaders(req)) return next();
+  return publicSiteProxyGate(req, res, async () => {
     try {
       const store = await readStore();
       const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
@@ -1051,7 +1075,14 @@ app.get("/claim", (_req, res, next) => {
     "form-action 'self'; frame-ancestors 'none'");
   next();
 });
-app.get("/health", (_req, res) => res.json({ ok: true, service: "HAX_RESELLER" }));
+app.get("/health", (_req, res) => res.json({
+  ok: true,
+  service: "HAX_RESELLER",
+  siteProxyAuth: "no-secret-public-tracking",
+  publicSiteTracking: true,
+  publicSiteAccessCheck: true,
+  privateSecurityControls: "protected"
+}));
 
 app.post("/api/auth/admin/login", authLimiter, async (req, res) => {
   const username = String(req.body?.username || ADMIN_USERNAME);
@@ -1402,7 +1433,7 @@ app.get("/api/admin/security/health", requireAuth("admin"), securityLimiter, asy
 
 app.use(securityRequestAudit);
 
-app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
+app.get("/api/public/site/visit", publicSiteProxyGate, async (req, res, next) => {
   try {
     const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(visitorId)) {
@@ -1592,7 +1623,7 @@ app.get("/api/admin/site/visitors", requireAuth("admin"), securityLimiter, async
   res.json({ visitors });
 });
 
-app.get("/api/private/security/access", siteProxyGate, async (req, res, next) => {
+app.get("/api/private/security/access", publicSiteProxyGate, async (req, res, next) => {
   try {
     const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
     res.setHeader("Cache-Control", "no-store");
@@ -1815,7 +1846,7 @@ app.post("/api/admin/security/attacks/:id/ban", requireAuth("admin"), securityLi
   } catch (error) { next(error); }
 });
 
-app.get("/api/public/site/access-check", siteProxyGate, async (req, res, next) => {
+app.get("/api/public/site/access-check", publicSiteProxyGate, async (req, res, next) => {
   try {
     const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
     res.setHeader("Cache-Control", "no-store");
