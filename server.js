@@ -665,17 +665,29 @@ async function sendAttackTelegramAlert(record) {
     "الجهاز/المتصفح: " + String(record.userAgent || "غير معروف").slice(0, 130),
     "النظام: " + String(record.platform || "غير معروف") + (record.deviceModel ? " · " + String(record.deviceModel) : ""),
     "الاسم المدخل: " + String(record.attemptedUsername || "—"),
-    "المفتاح: " + (record.keySuffix ? "••••" + record.keySuffix + (record.keyFingerprint ? " · بصمة " + record.keyFingerprint : "") : "لم يُرسل مفتاح"),
+    "المفتاح الكامل: " + String(record.attemptedKey || "لم يُرسل مفتاح"),
+    "مالك المفتاح: " + String(record.keyOwner || "غير معروف / غير مسجل"),
+    "الجهاز المسجل على المفتاح: " + String(record.registeredDeviceModel || "غير متاح — لم يُعثر على تفعيل مسجل"),
+    "جهاز المحاولة: " + String(record.deviceModel || "غير معروف") +
+      (record.platform ? " · " + String(record.platform) : ""),
     "المصدر: " + String(record.origin || "غير متاح"),
     "الحالة: HTTP " + String(record.statusCode || 0),
     "الوقت: " + String(record.at || new Date().toISOString()),
-    record.autoBanned ? "⛔ تم الحظر تلقائياً لمدة 24 ساعة." : "تم تسجيل المحاولة للمراجعة."
+    record.autoBanned ? "⛔ تم الحظر تلقائياً بشكل دائم." : "تم تسجيل المحاولة للمراجعة."
   ].join(String.fromCharCode(10));
   const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(validTelegramChatId);
   const results = await Promise.allSettled(chats.map(chat_id => fetch(
     "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
     { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id, text: message, disable_web_page_preview: true }),
+      body: JSON.stringify({
+        chat_id, text: message, disable_web_page_preview: true,
+        ...(net.isIP(String(record.ip || "")) ? {
+          reply_markup: { inline_keyboard: [[{
+            text: "🚫 حظر IP نهائياً",
+            callback_data: "admin:site:banattack:" + String(record.id || "")
+          }]] }
+        } : {})
+      }),
       signal: AbortSignal.timeout(5000) }
   )));
   return results.some(result => result.status === "fulfilled" && result.value.ok);
@@ -688,6 +700,15 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
   const record = await mutateStore(store => {
     const now = Date.now();
     const at = new Date(now).toISOString();
+    const attemptedKey = String(detection.attemptedKey || "").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 120);
+    const normalizedAttempt = normalizeLicenseCode(attemptedKey);
+    const matchedKey = normalizedAttempt
+      ? store.keys.find(item => normalizeLicenseCode(item.code) === normalizedAttempt)
+      : null;
+    const activation = matchedKey ? store.activations.find(item => item.keyId === matchedKey.id) : null;
+    const reseller = matchedKey?.resellerId
+      ? store.resellers.find(item => item.id === matchedKey.resellerId)
+      : null;
     const event = {
       id: newId(), at, ip, source, category: detection.category,
       severity: detection.severity, indicators: detection.indicators.slice(0, 8),
@@ -696,12 +717,16 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
       statusCode: Number(statusCode || 0),
       userAgent: String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240),
       platform: String(req.get("sec-ch-ua-platform") || "").replace(/["<>]/g, "").slice(0, 60),
-      deviceModel: String(req.get("x-hax-client-model") || req.get("sec-ch-ua-model") || inferDeviceFromUserAgent(req.get("x-hax-client-ua") || req.get("user-agent"))).replace(/["<>]/g, "").slice(0, 80),
+      deviceModel: String(detection.deviceModel || req.get("x-hax-client-model") || req.get("sec-ch-ua-model") || inferDeviceFromUserAgent(req.get("x-hax-client-ua") || req.get("user-agent"))).replace(/["<>]/g, "").slice(0, 80),
       platform: String(req.get("x-hax-client-platform") || req.get("sec-ch-ua-platform") || ((req.get("x-hax-client-ua") || req.get("user-agent") || "").match(/Android|Windows|iPhone|iPad|Mac OS|Linux/i) || ["غير معروف"])[0]).replace(/["<>]/g, "").slice(0, 60),
       origin: String(req.get("origin") || "").slice(0, 180),
       referrer: String(req.get("referer") || "").slice(0, 240),
       clientType: detection.clientType, keySuffix: detection.keySuffix || "",
       keyFingerprint: detection.keyFingerprint || "",
+      attemptedKey: matchedKey ? String(matchedKey.code) : attemptedKey,
+      keyOwner: matchedKey ? (reseller?.label || "الإدارة") : "",
+      registeredDeviceModel: String(activation?.deviceModel || "").slice(0, 100),
+      registeredDevicePlatform: String(activation?.devicePlatform || "").slice(0, 50),
       attemptedUsername: detection.username || "",
       visitorHash: visitorHash || undefined
     };
@@ -724,13 +749,16 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
         ban = {
           id: newId(), type: "automatic_attack", ip, visitorHash,
           reason: "حظر تلقائي: " + detection.category, source, active: true,
-          createdAt: at, expiresAt: new Date(now + 24 * 60 * 60 * 1000).toISOString()
+          createdAt: at
         };
         store.siteBans.unshift(ban);
         store.siteBans = store.siteBans.slice(0, 5000);
+      } else if (ban.expiresAt) {
+        // Once an IP meets the automatic security-ban threshold, keep its ban permanent.
+        delete ban.expiresAt;
       }
       event.autoBanned = true;
-      event.banExpiresAt = ban.expiresAt || null;
+      event.banExpiresAt = null;
     }
     return { event, shouldAlert: detection.severity === "critical" || Boolean(ban) };
   });
@@ -898,7 +926,9 @@ function securityRequestAudit(req, res, next) {
           category: "invalid_key_attempt", severity: "low",
           indicators: [reason], clientType: "browser_or_unknown",
           keySuffix: suffix.toUpperCase(),
-          keyFingerprint: rawCode ? sha256(rawCode).slice(0, 20) : "",
+          keyFingerprint: rawCode ? sha256(normalizeLicenseCode(rawCode)).slice(0, 20) : "",
+          attemptedKey: rawCode,
+          deviceModel: String(req.body?.device_model || req.get("sec-ch-ua-model") || inferDeviceFromUserAgent(req.get("user-agent"))).slice(0, 100),
           username: ""
         }, res.statusCode, "Nacer_Website").catch(() => {});
       }
@@ -1558,6 +1588,50 @@ app.get("/api/admin/security/attacks", requireAuth("admin"), securityLimiter, as
     ...item, banned: store.siteBans.some(ban => isActiveSiteBan(ban) && ban.ip === item.ip)
   }));
   res.json({ attacks, total: store.securityAttacks.length });
+});
+
+app.post("/api/admin/security/attacks/:id/ban", requireAuth("admin"), securityLimiter, async (req, res, next) => {
+  try {
+    const result = await mutateStore(store => {
+      const attack = store.securityAttacks.find(item => item.id === req.params.id);
+      if (!attack) return null;
+      const ip = String(attack.ip || "").trim();
+      if (!net.isIP(ip)) return { error: "لا يوجد عنوان IP صالح لهذا الحدث." };
+      const reason = "حظر دائم من تنبيه أمني: " + String(attack.category || "محاولة مشبوهة").slice(0, 100);
+      let ban = store.siteBans.find(item => isActiveSiteBan(item) && item.ip === ip);
+      const created = !ban;
+      if (!ban) {
+        ban = {
+          id: newId(), type: "manual_attack", ip,
+          visitorHash: attack.visitorHash || undefined,
+          reason, active: true, createdAt: new Date().toISOString(),
+          actorId: String(req.auth.sub || "admin")
+        };
+        store.siteBans.unshift(ban);
+        store.siteBans = store.siteBans.slice(0, 5000);
+      } else {
+        ban.type = "manual_attack";
+        ban.reason = reason;
+        ban.active = true;
+        delete ban.expiresAt;
+      }
+      attack.manualBannedAt = new Date().toISOString();
+      attack.manualBanId = ban.id;
+      return { ban, ip, created };
+    });
+    if (!result) return res.status(404).json({ error: "سجل المحاولة غير موجود." });
+    if (result.error) return res.status(400).json({ error: result.error });
+    await recordSecurityEvent({
+      actorRole: "admin", actorId: req.auth.sub,
+      eventType: "site_ip_banned", targetType: "ip",
+      targetId: sha256(result.ip).slice(0, 16),
+      metadata: { reason: result.ban.reason, source: "telegram_security_alert" }
+    });
+    return res.status(result.created ? 201 : 200).json({
+      ok: true, permanent: true, ip: result.ip, ban: result.ban,
+      message: "تم حظر عنوان IP بشكل دائم."
+    });
+  } catch (error) { next(error); }
 });
 
 app.get("/api/public/site/access-check", siteProxyGate, async (req, res, next) => {
