@@ -464,6 +464,140 @@ function requestClientIp(req) {
   return net.isIP(ip) ? ip : "";
 }
 
+const VPN_CHECK_CACHE_MS = 15 * 60 * 1000;
+const VPN_CHECK_TIMEOUT_MS = 6500;
+const VPN_DETECT_API = "https://iplogs.com/v1/check";
+
+async function inspectVpnIp(ip, userAgent = "") {
+  if (!net.isIP(String(ip || ""))) {
+    return { checked: false, isVpn: false, verdict: "unavailable", score: 0, provider: "" };
+  }
+
+  try {
+    const store = await readStore();
+    const now = Date.now();
+    const cached = store.siteVisitors.find(item =>
+      item.ip === ip &&
+      typeof item.vpnDetected === "boolean" &&
+      Number.isFinite(Date.parse(item.vpnCheckedAt || "")) &&
+      now - Date.parse(item.vpnCheckedAt) < VPN_CHECK_CACHE_MS
+    );
+    if (cached) {
+      return {
+        checked: true,
+        isVpn: cached.vpnDetected === true,
+        verdict: String(cached.vpnVerdict || (cached.vpnDetected ? "vpn_detected" : "clean")),
+        score: Number(cached.vpnScore || 0),
+        provider: String(cached.vpnProvider || ""),
+        cached: true
+      };
+    }
+
+    const response = await fetch(VPN_DETECT_API, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Accept": "application/json" },
+      body: JSON.stringify({ ip, user_agent: String(userAgent || "").slice(0, 240) }),
+      signal: AbortSignal.timeout(VPN_CHECK_TIMEOUT_MS)
+    });
+    if (!response.ok) {
+      console.warn("[VPN_CHECK] Provider returned HTTP " + response.status);
+      return { checked: false, isVpn: false, verdict: "unavailable", score: 0, provider: "" };
+    }
+    const data = await response.json();
+    const verdict = String(data.verdict || "unknown").toLowerCase();
+    const score = Number(data.score || 0);
+    const confidence = Number(data.confidence || 0);
+    const ipInfo = data.ip_info && typeof data.ip_info === "object" ? data.ip_info : {};
+    const matchedSignals = Array.isArray(data.signals)
+      ? data.signals.filter(item => item && item.matched === true).map(item => String(item.type || ""))
+      : [];
+    const isVpn = data.is_vpn === true || ipInfo.is_vpn === true ||
+      verdict === "vpn_detected" ||
+      (verdict === "vpn_likely" && score >= 0.90 && confidence >= 0.85) ||
+      ipInfo.is_proxy === true ||
+      matchedSignals.includes("tor_exit");
+    return {
+      checked: true,
+      isVpn,
+      verdict,
+      score: Number.isFinite(score) ? score : 0,
+      provider: String(ipInfo.vpn_provider || ipInfo.org || "").slice(0, 100),
+      signals: matchedSignals.slice(0, 12),
+      requestId: String(data.request_id || "").slice(0, 80),
+      cached: false
+    };
+  } catch (error) {
+    // Fail open if the external reputation provider is unavailable; do not lock
+    // ordinary visitors out because a third-party API is having an outage.
+    console.warn("[VPN_CHECK] Unavailable: " + String(error.message || error).slice(0, 180));
+    return { checked: false, isVpn: false, verdict: "unavailable", score: 0, provider: "" };
+  }
+}
+
+async function saveVpnCheckForRequest(req, result) {
+  if (!result?.checked || !req.haxVisitorHash || !req.haxSiteIp) return;
+  const now = new Date().toISOString();
+  const userAgent = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
+  const page = String(req.get("x-hax-site-path") || req.originalUrl || req.path || "/")
+    .replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
+  const referrer = String(req.get("referer") || "").slice(0, 240);
+  await mutateStore(store => {
+    let visitor = store.siteVisitors.find(item => item.visitorHash === req.haxVisitorHash);
+    if (!visitor) {
+      visitor = {
+        id: newId(), visitorHash: req.haxVisitorHash, ip: req.haxSiteIp,
+        firstSeenAt: now, lastSeenAt: now, visitCount: 1,
+        userAgent, page, referrer
+      };
+      store.siteVisitors.unshift(visitor);
+    } else {
+      visitor.ip = req.haxSiteIp;
+      visitor.lastSeenAt = now;
+      visitor.userAgent = userAgent || visitor.userAgent;
+      visitor.page = page || visitor.page;
+      visitor.referrer = referrer || visitor.referrer;
+    }
+    visitor.vpnDetected = result.isVpn === true;
+    visitor.vpnVerdict = String(result.verdict || "unknown").slice(0, 40);
+    visitor.vpnScore = Number(result.score || 0);
+    visitor.vpnProvider = String(result.provider || "").slice(0, 100);
+    visitor.vpnCheckedAt = now;
+    store.siteVisitors = store.siteVisitors.slice(0, 10000);
+
+    if (result.isVpn) {
+      const recentEvent = store.securityAttacks.find(item =>
+        item.category === "vpn_detected" && item.ip === req.haxSiteIp &&
+        Date.now() - Date.parse(item.at || "") < VPN_CHECK_CACHE_MS
+      );
+      if (!recentEvent) {
+        store.securityAttacks.unshift({
+          id: newId(), at: now, ip: req.haxSiteIp, source: "Nacer_Website",
+          category: "vpn_detected", severity: "high",
+          indicators: (result.signals || ["vpn_ip_intelligence"]).slice(0, 8),
+          method: String(req.method || "GET").slice(0, 12),
+          route: page,
+          statusCode: 403,
+          userAgent,
+          deviceModel: inferDeviceFromUserAgent(userAgent),
+          platform: String(req.get("x-hax-client-platform") || req.get("sec-ch-ua-platform") || "").replace(/[\\"<>]/g, "").slice(0, 60),
+          origin: String(req.get("origin") || "").slice(0, 180),
+          referrer,
+          clientType: "browser_or_unknown",
+          keySuffix: "",
+          keyFingerprint: "",
+          attemptedUsername: "",
+          vpnVerdict: String(result.verdict || "vpn_detected"),
+          vpnScore: Number(result.score || 0),
+          vpnProvider: String(result.provider || "").slice(0, 100)
+        });
+        store.securityAttacks = store.securityAttacks.slice(0, 20000);
+      }
+    }
+  });
+}
+
+const VPN_BLOCK_MESSAGE = "اكتشف نظام الحماية اتصالاً عبر VPN أو Proxy أو Tor. أوقفه ثم أعد تحميل الصفحة للمتابعة. إذا كان عنوان IP الأصلي محظوراً مسبقاً فسيظل الحظر سارياً بعد إيقاف VPN.";
+
 function classifySecurityRequest(req) {
   const pathValue = String(req.get("x-hax-site-path") || req.originalUrl || req.path || "").slice(0, 1600);
   const ua = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
@@ -674,7 +808,7 @@ function siteProxyGate(req, res, next) {
 
 async function siteIpGate(req, res, next) {
   // Legacy site proxies without the new private header keep working until InfinityFree files are replaced.
-  // Once the new PHP proxy sends the header, validation and IP/browser bans are enforced.
+  // Once the new PHP proxy sends the header, IP bans and VPN checks are enforced.
   if (!req.get("x-hax-proxy-secret")) return next();
   return siteProxyGate(req, res, async () => {
     try {
@@ -685,6 +819,14 @@ async function siteIpGate(req, res, next) {
         return res.status(403).json({
           blocked: true, reason: "site_ip_banned",
           error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT."
+        });
+      }
+      const vpn = await inspectVpnIp(req.haxSiteIp, req.get("x-hax-client-ua") || req.get("user-agent"));
+      if (vpn.checked) await saveVpnCheckForRequest(req, vpn);
+      if (vpn.isVpn) {
+        return res.status(403).json({
+          blocked: true, reason: "vpn_required", error: VPN_BLOCK_MESSAGE,
+          vpn: true, verdict: vpn.verdict, score: vpn.score
         });
       }
       next();
@@ -1150,10 +1292,24 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
     const userAgent = String(req.get("x-hax-client-ua") || req.get("user-agent") || "").slice(0, 240);
     const page = String(req.get("x-hax-page") || "/").replace(/[<>\\u0000-\\u001f]/g, "").slice(0, 180);
     const referrer = String(req.get("referer") || "").slice(0, 300);
+
+    // A pre-existing IP or visitor-identity ban always wins, including after
+    // the visitor turns a VPN off and returns to the original public IP.
+    const previousStore = await readStore();
+    const existingBan = previousStore.siteBans.find(item => isActiveSiteBan(item) &&
+      (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
+    if (existingBan) {
+      return res.status(403).json({
+        blocked: true, reason: "site_ip_banned",
+        error: "هذا العنوان محظور مسبقاً من موقع HAX_NON_ROOT. إيقاف VPN لا يرفع الحظر الأصلي."
+      });
+    }
+
+    const vpn = await inspectVpnIp(req.haxSiteIp, userAgent);
     const result = await mutateStore(store => {
       const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
         (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
-      if (ban) return { blocked: true };
+      if (ban) return { blocked: true, reason: "site_ip_banned" };
       let visitor = store.siteVisitors.find(item => item.visitorHash === visitorHash);
       if (!visitor) {
         visitor = {
@@ -1173,13 +1329,51 @@ app.get("/api/public/site/visit", siteProxyGate, async (req, res, next) => {
         visitor.page = page || visitor.page;
         visitor.referrer = referrer || visitor.referrer;
       }
+      if (vpn.checked) {
+        visitor.vpnDetected = vpn.isVpn === true;
+        visitor.vpnVerdict = String(vpn.verdict || "unknown").slice(0, 40);
+        visitor.vpnScore = Number(vpn.score || 0);
+        visitor.vpnProvider = String(vpn.provider || "").slice(0, 100);
+        visitor.vpnCheckedAt = now;
+      }
+      if (vpn.isVpn) {
+        const recentEvent = store.securityAttacks.find(item =>
+          item.category === "vpn_detected" && item.ip === req.haxSiteIp &&
+          Date.now() - Date.parse(item.at || "") < VPN_CHECK_CACHE_MS
+        );
+        if (!recentEvent) {
+          store.securityAttacks.unshift({
+            id: newId(), at: now, ip: req.haxSiteIp, source: "Nacer_Website",
+            category: "vpn_detected", severity: "high",
+            indicators: (vpn.signals || ["vpn_ip_intelligence"]).slice(0, 8),
+            method: "GET", route: "/api/public/site/visit", statusCode: 403,
+            userAgent, deviceModel: inferDeviceFromUserAgent(userAgent),
+            platform: String(req.get("x-hax-client-platform") || req.get("sec-ch-ua-platform") || "").replace(/[\\"<>]/g, "").slice(0, 60),
+            origin: String(req.get("origin") || "").slice(0, 180),
+            referrer, clientType: "browser_or_unknown", keySuffix: "",
+            keyFingerprint: "", attemptedUsername: "",
+            vpnVerdict: String(vpn.verdict || "vpn_detected"),
+            vpnScore: Number(vpn.score || 0), vpnProvider: String(vpn.provider || "").slice(0, 100)
+          });
+          store.securityAttacks = store.securityAttacks.slice(0, 20000);
+        }
+      }
       store.siteVisitors = store.siteVisitors.slice(0, 10000);
-      return { blocked: false, visitorId: visitor.id, visitCount: visitor.visitCount };
+      return {
+        blocked: false, vpnBlocked: vpn.isVpn === true,
+        visitorId: visitor.id, visitCount: visitor.visitCount
+      };
     });
     if (result.blocked) {
       return res.status(403).json({
         blocked: true, reason: "site_ip_banned",
-        error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT."
+        error: "هذا العنوان محظور مسبقاً من موقع HAX_NON_ROOT. إيقاف VPN لا يرفع الحظر الأصلي."
+      });
+    }
+    if (result.vpnBlocked) {
+      return res.status(403).json({
+        blocked: true, reason: "vpn_required", error: VPN_BLOCK_MESSAGE,
+        vpn: true, verdict: vpn.verdict, score: vpn.score
       });
     }
     res.setHeader("Cache-Control", "no-store");
@@ -1355,7 +1549,10 @@ app.get("/api/public/site/access-check", siteProxyGate, async (req, res, next) =
   try {
     const blocked = await isClientBlocked(req.haxSiteIp, req.haxVisitorHash);
     res.setHeader("Cache-Control", "no-store");
-    if (blocked) return res.status(403).json({ allowed: false, blocked: true, error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT." });
+    if (blocked) return res.status(403).json({ allowed: false, blocked: true, reason: "site_ip_banned", error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT." });
+    const vpn = await inspectVpnIp(req.haxSiteIp, req.get("x-hax-client-ua") || req.get("user-agent"));
+    if (vpn.checked) await saveVpnCheckForRequest(req, vpn);
+    if (vpn.isVpn) return res.status(403).json({ allowed: false, blocked: true, reason: "vpn_required", error: VPN_BLOCK_MESSAGE });
     return res.json({ allowed: true });
   } catch (error) { next(error); }
 });
