@@ -123,3 +123,18 @@ TELEGRAM_CHAT_IDS=${{HAX_BOT.ADMIN_IDS}}
 شغّل `npm test` لتشغيل اختبارات التنقية وسعة سجل التدقيق والتشفير وفك التشفير وإلغاء ربط الجهاز. كما يمكن التحقق من بناء ملف الخادم عبر `node --check server.js`.
 
 **استعادة يدوية:** استخدم نقطة Restore من لوحة الإدارة بعد تنزيل النسخة المطلوبة. احتفظ دائماً بنسخة من `BACKUP_ENCRYPTION_KEY خارج Railway قبل الاعتماد على النسخ المشفرة.
+
+## تكامل Cloudflare Pages دون سرّ يدوي
+
+يدعم إصدار Cloudflare الخاص بـ HAX_NON_ROOT مسارات الواجهة العامة التالية دون ضبط `HAX_SITE_PROXY_SECRET` في Cloudflare:
+- `GET /api/public/site/visit` تسجيل الزيارة ومعرّف الزائر.
+- `GET /api/public/site/access-check` فحص الحظر وحالة VPN.
+- `GET /api/public/maintenance` فحص وضع الصيانة.
+- `POST /api/check` و`POST /api/verify` التحقق من المفاتيح.
+
+يجب أن يرسل Cloudflare Worker ترويسات `X-Hax-Client-IP` و`X-Hax-Visitor-ID`. يعرض `GET /health` خصائص `siteProxyAuth` و`publicSiteTracking` و`publicSiteAccessCheck` حتى يستطيع Worker تشخيص توافق إصدار الخادم.
+
+**حدود وضع عدم وجود السر:** ترويسات IP والزائر في هذا الوضع ليست توقيعاً تشفيرياً؛ يمكن نظرياً تزويرها عند الاتصال المباشر بعنوان Railway. لذلك تبقى واجهات إدارة المدير والموزع محمية برمز Bearer، وتظل مسارات إدارة مركز الأمان الداخلية محمية بالبوابة الخاصة. لا تكشف تلك المسارات عبر Worker عام.
+
+إذا كان `HAX_SITE_PROXY_SECRET` مستخدماً بالفعل بين خدمتي `HAX_PASSWORD` و`HAX_RESELLER`، اتركه في Railway حتى لا تتعطل أدوات الإدارة الداخلية. لا تحتاج إلى نسخ هذا السر إلى Cloudflare Pages.
+
