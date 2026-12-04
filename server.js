@@ -887,11 +887,16 @@ app.use(async (req, res, next) => {
       }
     }
 
+    const isClientKeyValidation = req.path === "/api/check" || req.path === "/api/verify";
     if (req.haxClientIp && await isClientBlocked(req.haxClientIp, req.haxVisitorHash) &&
-        !isAdminLoginRequest && !hasCurrentAdminSession) {
+        !isAdminLoginRequest && !hasCurrentAdminSession && !isClientKeyValidation) {
       res.setHeader("Cache-Control", "no-store");
       if (req.path.startsWith("/api/")) {
-        return res.status(403).json({ blocked: true, reason: "security_block", error: "تم إيقاف الوصول لهذا العنوان بسبب نشاط أمني." });
+        return res.status(403).json({
+          blocked: true, reason: "security_block",
+          message: SITE_BANNED_ACCESS_MESSAGE,
+          error: SITE_BANNED_ACCESS_MESSAGE
+        });
       }
       return res.status(403).type("html").send("<!doctype html><html lang='ar' dir='rtl'><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>HAX · Access blocked</title><body style='margin:0;background:#07080b;color:#fff;font:16px Arial;min-height:100vh;display:grid;place-items:center'><main style='max-width:560px;margin:24px;padding:32px;border:1px solid #7d1829;border-radius:18px;background:#111318;text-align:center'><h1 style='color:#ff475f'>تم حظر الوصول</h1><p>تم إيقاف هذا الاتصال بسبب نشاط أمني غير مسموح.</p><small style='color:#aaa'>HAX_NON_ROOT Security</small></main></body></html>");
     }
