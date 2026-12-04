@@ -346,13 +346,25 @@ async function recordSecurityEvent(event) {
 async function sendTelegramSecurityAlert(record) {
   if (!telegramConfigured()) return false;
   const cooldownKey = String(record.eventType || "event") + ":" +
-    (record.eventType === "invalid_key_attempt" ? "aggregate" : String(record.metadata?.keySuffix || "none"));
+    (record.eventType === "invalid_key_attempt" ? "aggregate" : String(record.metadata?.keySuffix || record.targetId || "none"));
   const now = Date.now();
   if (now - (telegramCooldowns.get(cooldownKey) || 0) < 5 * 60 * 1000) return false;
   telegramCooldowns.set(cooldownKey, now);
   if (telegramCooldowns.size > 1000) {
     for (const [entry, time] of telegramCooldowns) if (now - time > 60 * 60 * 1000) telegramCooldowns.delete(entry);
   }
+
+  const store = record.targetType === "key" && record.targetId
+    ? await readStore().catch(() => emptyStore())
+    : null;
+  const key = store ? store.keys.find(item => item.id === record.targetId) || null : null;
+  const activation = key && store ? store.activations.find(item => item.keyId === key.id) || null : null;
+  const reseller = key?.resellerId && store
+    ? store.resellers.find(item => item.id === key.resellerId) || null
+    : null;
+  const ip = String(activation?.lastIp || "");
+  const device = String(activation?.deviceModel || "غير متاح");
+  const platform = String(activation?.devicePlatform || "غير معروف");
   const labels = {
     happ_hwid_bound: "تم ربط جهاز Happ لأول مرة",
     happ_hwid_mismatch: "محاولة مشاركة اشتراك من جهاز آخر",
@@ -364,16 +376,37 @@ async function sendTelegramSecurityAlert(record) {
   const message = [
     "🚨 HAX_NON_ROOT",
     "الحدث: " + (labels[record.eventType] || record.eventType),
-    "المفتاح: " + suffix,
+    "المفتاح الكامل: " + String(key?.code || suffix),
+    "مالك المفتاح: " + String(key ? (reseller?.label || "الإدارة") : "غير متاح"),
+    "IP المرتبط بالتفعيل: " + (net.isIP(ip) ? ip : "غير مسجل لهذا التفعيل"),
+    "الجهاز المسجل: " + device,
+    "النظام: " + platform,
     "الوقت: " + new Date(record.at).toISOString() + " UTC"
   ].join(String.fromCharCode(10));
+
+  const inlineKeyboard = [];
+  if (net.isIP(ip)) {
+    inlineKeyboard.push([{
+      text: "🚫 حظر IP نهائياً",
+      callback_data: "admin:site:banip:" + ip
+    }]);
+  }
+  if (key?.id) {
+    inlineKeyboard.push([{
+      text: "🔑 تعطيل المفتاح نهائياً",
+      callback_data: "admin:key:disable:" + key.id
+    }]);
+  }
   const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(validTelegramChatId);
   const results = await Promise.allSettled(chats.map(chat_id => fetch(
     "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage",
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id, text: message, disable_web_page_preview: true }),
+      body: JSON.stringify({
+        chat_id, text: message, disable_web_page_preview: true,
+        ...(inlineKeyboard.length ? { reply_markup: { inline_keyboard: inlineKeyboard } } : {})
+      }),
       signal: AbortSignal.timeout(5000)
     }
   )));
