@@ -24,6 +24,13 @@ const JWT_SECRET = process.env.JWT_SECRET || "";
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || "";
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || "";
 const ADMIN_PASSWORD_HASH = bcrypt.hash(ADMIN_PASSWORD, 10);
+// Dedicated credentials for the Telegram bot. They are independent of the
+// dashboard password so changing the human admin password cannot break the bot.
+const HAX_BOT_ADMIN_USERNAME = String(process.env.HAX_BOT_ADMIN_USERNAME || "").trim();
+const HAX_BOT_ADMIN_PASSWORD = process.env.HAX_BOT_ADMIN_PASSWORD || "";
+const HAX_BOT_ADMIN_PASSWORD_HASH = HAX_BOT_ADMIN_PASSWORD
+  ? bcrypt.hash(HAX_BOT_ADMIN_PASSWORD, 10)
+  : Promise.resolve("");
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, "data", "store.json");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const BACKUP_DIR = path.join(path.dirname(DATA_FILE), "backups");
@@ -56,6 +63,11 @@ if (JWT_SECRET.length < 48) {
 }
 if (!ADMIN_USERNAME || ADMIN_PASSWORD.length < 14) {
   console.error("Set ADMIN_USERNAME and an ADMIN_PASSWORD of at least 14 characters.");
+  process.exit(1);
+}
+if ((Boolean(HAX_BOT_ADMIN_USERNAME) !== Boolean(HAX_BOT_ADMIN_PASSWORD)) ||
+    (HAX_BOT_ADMIN_PASSWORD && HAX_BOT_ADMIN_PASSWORD.length < 32)) {
+  console.error("HAX_BOT_ADMIN_USERNAME and HAX_BOT_ADMIN_PASSWORD must both be set; the password must be at least 32 characters.");
   process.exit(1);
 }
 if (Buffer.byteLength(SUBSCRIPTION_INTERNAL_SECRET, "utf8") < 48) {
@@ -940,9 +952,12 @@ app.post("/api/auth/admin/login", authLimiter, async (req, res) => {
   const password = String(req.body?.password || "");
   const store = await readStore();
   const expectedHash = store.settings.adminPasswordHash || await ADMIN_PASSWORD_HASH;
-  const validUser = username === ADMIN_USERNAME;
-  const validPass = await bcrypt.compare(password, expectedHash);
-  if (!validUser || !validPass) {
+  const isDashboardAdmin = username === ADMIN_USERNAME;
+  const isTelegramBotAdmin = Boolean(HAX_BOT_ADMIN_USERNAME && username === HAX_BOT_ADMIN_USERNAME);
+  const validPass = isDashboardAdmin
+    ? await bcrypt.compare(password, expectedHash)
+    : (isTelegramBotAdmin && await bcrypt.compare(password, await HAX_BOT_ADMIN_PASSWORD_HASH));
+  if (!validPass) {
     const suffix = String(username || "").replace(/[^A-Za-z0-9]/g, "").slice(-4);
     await recordSecurityEvent({ actorRole: "anonymous", eventType: "admin_login_failed", targetType: "system", metadata: { reason: "invalid_credentials", ip: req.haxClientIp || requestClientIp(req), attemptedUsername: username.slice(0, 80), usernameSuffix: suffix } });
     recordSecurityAttack(req, {
