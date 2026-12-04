@@ -2703,14 +2703,26 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     if (!activation) return { status: "not_found" };
     const key = store.keys.find(item => item.id === activation.keyId);
     if (!key) return { status: "not_found" };
+
+    // Happ refresh requests arrive through the private proxy. Trust the client IP
+    // only on this secret-authenticated endpoint, then apply active site IP bans.
+    const subscriptionClientIp = String(req.get("x-hax-client-ip") || "").trim();
+    if (net.isIP(subscriptionClientIp) && store.siteBans.some(ban =>
+      isActiveSiteBan(ban) && ban.ip === subscriptionClientIp
+    )) {
+      return { status: "user_banned", banType: "site_ip" };
+    }
+
     if (key.accessMessageBlocked === true) {
       return {
         status: "custom_access_message",
         message: key.accessMessage || KEY_EXPIRED_CUSTOM_MESSAGE
       };
     }
-    if (key.banReason === "subscription_distribution") return { status: "distribution_banned" };
-    if (key.isActive === false || !key.expiresAt || Date.parse(key.expiresAt) <= Date.now()) {
+    if (key.banReason === "subscription_distribution" || key.isActive === false) {
+      return { status: "user_banned", banType: "key" };
+    }
+    if (!key.expiresAt || Date.parse(key.expiresAt) <= Date.now()) {
       return { status: "expired" };
     }
     if (store.settings.maintenance.client) return { status: "maintenance" };
@@ -2758,6 +2770,12 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     return res.status(423).json({
       ok: false, banned: true, reason: "custom_access_message",
       message: decision.message || KEY_EXPIRED_CUSTOM_MESSAGE
+    });
+  }
+  if (decision.status === "user_banned") {
+    return res.status(423).json({
+      ok: false, banned: true, reason: "user_banned",
+      ban_type: decision.banType || "key"
     });
   }
   if (decision.status === "distribution_banned") {
