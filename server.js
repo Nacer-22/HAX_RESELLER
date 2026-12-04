@@ -2864,6 +2864,7 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
       activationId: activation.id,
       subscriptionToken,
       happ_url: activation.happUrlEncrypted || null,
+      happ_url_base: String(activation.happUrlBase || ""),
       auditKeyId: key.id,
       auditKeySuffix: String(key.code || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase(),
       wasNewActivation
@@ -2895,7 +2896,7 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
     }, 200, "Nacer_Website", { forceAlert: true });
   }
   let happUrl = result.happ_url;
-  if (!happUrl || !happUrl.startsWith("happ://crypt5/")) {
+  if (!happUrl || !happUrl.startsWith("happ://crypt5/") || result.happ_url_base !== SUBSCRIPTION_PUBLIC_BASE_URL) {
     const subscriptionUrl = SUBSCRIPTION_PUBLIC_BASE_URL + "/s/" + encodeURIComponent(result.subscriptionToken);
     try {
       happUrl = await createHappEncryptedLink(subscriptionUrl);
@@ -2913,7 +2914,10 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
       const key = activation && store.keys.find(item => item.id === activation.keyId);
       if (!activation || activation.subscriptionTokenHash !== sha256(result.subscriptionToken) ||
           !key || key.isActive === false || !key.expiresAt || Date.parse(key.expiresAt) <= Date.now()) return false;
-      if (!activation.happUrlEncrypted) activation.happUrlEncrypted = happUrl;
+      if (!activation.happUrlEncrypted || String(activation.happUrlBase || "") !== SUBSCRIPTION_PUBLIC_BASE_URL) {
+        activation.happUrlEncrypted = happUrl;
+        activation.happUrlBase = SUBSCRIPTION_PUBLIC_BASE_URL;
+      }
       happUrl = activation.happUrlEncrypted;
       return true;
     });
