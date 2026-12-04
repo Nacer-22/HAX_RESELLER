@@ -40,6 +40,9 @@ const TELEGRAM_CHAT_IDS = process.env.TELEGRAM_CHAT_IDS || "";
 const telegramCooldowns = new Map();
 const allowedOrigins = (process.env.ALLOWED_ORIGINS || "").split(",").map(v => v.trim()).filter(Boolean);
 const SUBSCRIPTION_INTERNAL_SECRET = process.env.SUBSCRIPTION_INTERNAL_SECRET || "";
+const BOT_STORAGE_SECRET = process.env.BOT_STORAGE_SECRET || "";
+const BOT_STORAGE_FILE = path.join(path.dirname(DATA_FILE), "hax_bot_storage.json");
+const BOT_STORAGE_MAX_BYTES = 8 * 1024 * 1024;
 const SUBSCRIPTION_PUBLIC_BASE_URL = String(process.env.SUBSCRIPTION_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
 const HAX_SITE_PROXY_SECRET = process.env.HAX_SITE_PROXY_SECRET || "";
 const SUBSCRIPTION_CONFIG_FILE = process.env.SUBSCRIPTION_CONFIG_FILE || "7WAY.json";
@@ -83,6 +86,18 @@ try {
 }
 
 app.use(helmet());
+
+function botStorageAuth(req, res, next) {
+  const actual = Buffer.from(String(req.get("x-hax-bot-storage-secret") || ""), "utf8");
+  const expected = Buffer.from(BOT_STORAGE_SECRET, "utf8");
+  if (expected.length < 48 || actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    return res.status(401).json({ error: "Unauthorized" });
+  }
+  return next();
+}
+
+// Authenticate before parsing the larger private storage payload.
+app.use("/api/private/bot-storage", botStorageAuth, express.json({ limit: "8mb", strict: true }));
 if (!allowedOrigins.length) {
   console.error("ALLOWED_ORIGINS must contain the exact trusted front-end origins.");
   process.exit(1);
@@ -128,7 +143,7 @@ const apiLimiter = rateLimit({
   keyGenerator: req => crypto.createHash("sha256")
     .update(requestClientIp(req) || req.ip || "unknown")
     .digest("hex").slice(0, 32),
-  skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/") || req.path.startsWith("/private/subscription-config/"),
+  skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/") || req.path.startsWith("/private/subscription-config/") || req.path.startsWith("/private/bot-storage"),
   message: { error: "طلبات كثيرة من هذا الاتصال. حاول بعد قليل." }
 });
 app.use("/api", apiLimiter);
@@ -136,6 +151,80 @@ app.use("/api", (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
   next();
+});
+
+let botStorageQueue = Promise.resolve();
+
+async function readBotStorageFile() {
+  try {
+    const raw = await fs.readFile(BOT_STORAGE_FILE, "utf8");
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new Error("Bot storage root must be a JSON object.");
+    }
+    return data;
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+async function writeBotStorageFile(raw) {
+  await fs.mkdir(path.dirname(BOT_STORAGE_FILE), { recursive: true });
+
+  // Keep the previous valid bytes as a local recovery copy on the larger volume.
+  try {
+    const previous = await fs.readFile(BOT_STORAGE_FILE);
+    const backupTemp = BOT_STORAGE_FILE + ".bak.tmp";
+    await fs.writeFile(backupTemp, previous, { mode: 0o600 });
+    await fs.rename(backupTemp, BOT_STORAGE_FILE + ".bak");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+
+  const temp = BOT_STORAGE_FILE + "." + crypto.randomBytes(5).toString("hex") + ".tmp";
+  try {
+    await fs.writeFile(temp, raw, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    await fs.rename(temp, BOT_STORAGE_FILE);
+  } catch (error) {
+    await fs.unlink(temp).catch(() => {});
+    throw error;
+  }
+}
+
+app.get("/api/private/bot-storage", async (_req, res) => {
+  try {
+    const data = await readBotStorageFile();
+    return res.json({ exists: Boolean(data), data });
+  } catch (error) {
+    console.error("[BOT_STORAGE] Read failed:", error.message);
+    return res.status(500).json({ error: "Bot storage could not be read." });
+  }
+});
+
+app.put("/api/private/bot-storage", async (req, res) => {
+  const data = req.body && req.body.data;
+  const isObject = value => value && typeof value === "object" && !Array.isArray(value);
+  if (!isObject(data) || !isObject(data.users) || !isObject(data.products) ||
+      !isObject(data.gifts) || !isObject(data.settings) || !isObject(data.stats)) {
+    return res.status(400).json({ error: "Invalid bot storage document." });
+  }
+
+  const raw = JSON.stringify(data, null, 2);
+  const sizeBytes = Buffer.byteLength(raw, "utf8");
+  if (sizeBytes > BOT_STORAGE_MAX_BYTES) {
+    return res.status(413).json({ error: "Bot storage document is too large." });
+  }
+
+  const task = botStorageQueue.then(() => writeBotStorageFile(raw));
+  botStorageQueue = task.catch(() => {});
+  try {
+    await task;
+    return res.json({ ok: true, sizeBytes, updatedAt: new Date().toISOString() });
+  } catch (error) {
+    console.error("[BOT_STORAGE] Write failed:", error.message);
+    return res.status(500).json({ error: "Bot storage could not be saved." });
+  }
 });
 
 const authLimiter = rateLimit({
