@@ -2707,10 +2707,16 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     // Happ refresh requests arrive through the private proxy. Trust the client IP
     // only on this secret-authenticated endpoint, then apply active site IP bans.
     const subscriptionClientIp = String(req.get("x-hax-client-ip") || "").trim();
-    if (net.isIP(subscriptionClientIp) && store.siteBans.some(ban =>
-      isActiveSiteBan(ban) && ban.ip === subscriptionClientIp
+    const activationIp = String(activation.lastIp || "").trim();
+    const activationVisitorHash = String(activation.visitorHash || "");
+    if (store.siteBans.some(ban =>
+      isActiveSiteBan(ban) && (
+        (net.isIP(subscriptionClientIp) && ban.ip === subscriptionClientIp) ||
+        (net.isIP(activationIp) && ban.ip === activationIp) ||
+        (activationVisitorHash && ban.visitorHash === activationVisitorHash)
+      )
     )) {
-      return { status: "user_banned", banType: "site_ip" };
+      return { status: "user_banned", banType: "site_ip_or_device" };
     }
 
     if (key.accessMessageBlocked === true) {
