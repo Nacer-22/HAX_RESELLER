@@ -8,6 +8,7 @@ const rateLimit = require("express-rate-limit");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
 const crypto = require("crypto");
+const webpush = require("web-push");
 const net = require("node:net");
 const fs = require("fs/promises");
 const path = require("path");
@@ -59,6 +60,13 @@ const OFFERWALLME_PUBLIC_API_KEY = process.env.OFFERWALLME_PUBLIC_API_KEY || "";
 const OFFERWALLME_PRIVATE_SECRET = process.env.OFFERWALLME_PRIVATE_SECRET || "";
 const OFFERWALLME_BEARER_TOKEN = process.env.OFFERWALLME_BEARER_TOKEN || "";
 const OFFERWALLME_DEFAULT_COUNTRY = String(process.env.OFFERWALLME_DEFAULT_COUNTRY || "DZ").toUpperCase();
+
+const PUSH_VAPID_PUBLIC_KEY = String(process.env.HAX_PUSH_VAPID_PUBLIC_KEY || "").trim();
+const PUSH_VAPID_PRIVATE_KEY = String(process.env.HAX_PUSH_VAPID_PRIVATE_KEY || "").trim();
+const PUSH_REMINDER_WINDOW_MS = 60 * 60 * 1000;
+const PUSH_REMINDER_REPEAT_MS = 15 * 60 * 1000;
+let pushNotificationsReady = false;
+
 
 if (JWT_SECRET.length < 48) {
   console.error("JWT_SECRET must contain at least 48 random characters.");
@@ -3100,6 +3108,143 @@ app.post("/api/verify", verifyLimiter, siteIpGate, async (req, res) => {
   });
 });
 
+
+function isValidWebPushSubscription(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  let endpoint;
+  try { endpoint = new URL(String(value.endpoint || "")); } catch { return false; }
+  return endpoint.protocol === "https:" &&
+    endpoint.href.length <= 4096 &&
+    value.keys && typeof value.keys.p256dh === "string" &&
+    value.keys.p256dh.length >= 40 && value.keys.p256dh.length <= 200 &&
+    typeof value.keys.auth === "string" &&
+    value.keys.auth.length >= 16 && value.keys.auth.length <= 100;
+}
+
+app.post("/api/push/vapid-public-key", siteIpGate, async (_req, res) => {
+  if (!pushNotificationsReady || !PUSH_VAPID_PUBLIC_KEY) {
+    return res.status(503).json({ error: "خدمة إشعارات HAX غير مهيأة حالياً." });
+  }
+  return res.json({ publicKey: PUSH_VAPID_PUBLIC_KEY });
+});
+
+app.post("/api/push/subscribe", verifyLimiter, siteIpGate, async (req, res) => {
+  if (!pushNotificationsReady) return res.status(503).json({ error: "خدمة إشعارات HAX غير مهيأة حالياً." });
+  const code = normalizeLicenseCode(req.body?.code);
+  const deviceId = String(req.body?.device_id || "").trim();
+  const incoming = req.body?.subscription;
+  if (!isSupportedLicenseCode(code) || deviceId.length < 8 || deviceId.length > 200 || !isValidWebPushSubscription(incoming)) {
+    return res.status(400).json({ error: "بيانات تفعيل الإشعارات غير صالحة." });
+  }
+  const endpoint = new URL(incoming.endpoint).href;
+  const subscription = {
+    endpoint,
+    expirationTime: Number.isFinite(Number(incoming.expirationTime)) ? Number(incoming.expirationTime) : null,
+    keys: { p256dh: incoming.keys.p256dh, auth: incoming.keys.auth }
+  };
+  const result = await mutateStore(store => {
+    if (isRequestSiteBanned(store, req)) return { error: SITE_BANNED_ACCESS_MESSAGE, status: 403 };
+    const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
+    if (!key || key.isActive === false || key.accessMessageBlocked === true ||
+        key.banReason === "subscription_distribution" ||
+        !key.expiresAt || Date.parse(key.expiresAt) <= Date.now()) {
+      return { error: "المفتاح غير نشط أو منتهي الصلاحية.", status: 403 };
+    }
+    const activation = store.activations.find(item => item.keyId === key.id && item.deviceId === deviceId);
+    if (!activation || isActivationSiteBanned(store, activation)) {
+      return { error: "يجب تفعيل المفتاح على هذا الجهاز أولاً.", status: 403 };
+    }
+    const list = Array.isArray(activation.pushSubscriptions) ? activation.pushSubscriptions : [];
+    activation.pushSubscriptions = list.filter(item => item && item.endpoint !== endpoint).slice(-2);
+    activation.pushSubscriptions.push(subscription);
+    return { ok: true, subscriptions: activation.pushSubscriptions.length };
+  });
+  if (result.error) return res.status(result.status || 400).json({ error: result.error });
+  return res.json({ ok: true, subscriptions: result.subscriptions });
+});
+
+app.post("/api/push/unsubscribe", verifyLimiter, siteIpGate, async (req, res) => {
+  const code = normalizeLicenseCode(req.body?.code);
+  const deviceId = String(req.body?.device_id || "").trim();
+  const endpoint = String(req.body?.endpoint || "");
+  if (!isSupportedLicenseCode(code) || deviceId.length < 8 || deviceId.length > 200 || endpoint.length > 4096) {
+    return res.status(400).json({ error: "بيانات إلغاء الإشعارات غير صالحة." });
+  }
+  await mutateStore(store => {
+    const key = store.keys.find(item => normalizeLicenseCode(item.code) === code);
+    const activation = key && store.activations.find(item => item.keyId === key.id && item.deviceId === deviceId);
+    if (activation && Array.isArray(activation.pushSubscriptions)) {
+      activation.pushSubscriptions = activation.pushSubscriptions.filter(item => item.endpoint !== endpoint);
+    }
+  });
+  return res.json({ ok: true });
+});
+
+let pushSchedulerRunning = false;
+async function runExpiryPushScheduler() {
+  if (!pushNotificationsReady || pushSchedulerRunning) return;
+  pushSchedulerRunning = true;
+  try {
+    const now = Date.now();
+    const snapshot = await readStore();
+    const keyMap = new Map(snapshot.keys.map(key => [key.id, key]));
+    for (const activation of snapshot.activations) {
+      const key = keyMap.get(activation.keyId);
+      if (!key || key.isActive === false || key.accessMessageBlocked === true ||
+          key.banReason === "subscription_distribution" || !key.expiresAt) continue;
+      const expiry = Date.parse(key.expiresAt);
+      const remaining = expiry - now;
+      if (!Number.isFinite(expiry) || remaining <= 0 || remaining > PUSH_REMINDER_WINDOW_MS) continue;
+      const subscriptions = Array.isArray(activation.pushSubscriptions) ? activation.pushSubscriptions : [];
+      if (!subscriptions.length) continue;
+      const lastSent = Date.parse(activation.pushLastReminderAt || "") || 0;
+      if (lastSent && now - lastSent < PUSH_REMINDER_REPEAT_MS) continue;
+
+      const claimed = await mutateStore(store => {
+        const current = store.activations.find(item => item.id === activation.id);
+        if (!current || !Array.isArray(current.pushSubscriptions) || !current.pushSubscriptions.length) return [];
+        const previous = Date.parse(current.pushLastReminderAt || "") || 0;
+        if (previous && now - previous < PUSH_REMINDER_REPEAT_MS) return [];
+        current.pushLastReminderAt = new Date(now).toISOString();
+        return current.pushSubscriptions.slice();
+      });
+      if (!claimed.length) continue;
+
+      const payload = JSON.stringify({
+        title: "HAX_NON_ROOT · تنبيه انتهاء المفتاح",
+        body: "🚨 تبقّت ساعة أو أقل على انتهاء مفتاحك. جدّد الآن لتجنب انقطاع الخدمة.",
+        url: "https://t.me/Nacer_22",
+        tag: "hax-expiry-" + String(key.id).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24)
+      });
+      await Promise.all(claimed.map(async subscription => {
+        try {
+          await webpush.sendNotification(subscription, payload, {
+            TTL: 300,
+            urgency: "high",
+            topic: "hax" + String(key.id).replace(/[^A-Za-z0-9_-]/g, "").slice(0, 24)
+          });
+        } catch (error) {
+          const status = Number(error && error.statusCode);
+          if (status === 404 || status === 410) {
+            await mutateStore(store => {
+              const current = store.activations.find(item => item.id === activation.id);
+              if (current && Array.isArray(current.pushSubscriptions)) {
+                current.pushSubscriptions = current.pushSubscriptions.filter(item => item.endpoint !== subscription.endpoint);
+              }
+            });
+          } else {
+            console.warn("[HAX_PUSH] Delivery failed:", status || "unknown");
+          }
+        }
+      }));
+    }
+  } catch (error) {
+    console.error("[HAX_PUSH] Scheduler failed:", error.message);
+  } finally {
+    pushSchedulerRunning = false;
+  }
+}
+
 app.use((req, res, next) => {
   if (req.path.endsWith(".html") || req.path.endsWith(".js") || req.path.endsWith(".css")) {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
@@ -3145,7 +3290,22 @@ async function start() {
     console.warn("Single-device migration revoked " + migration.revokedLegacyDeviceLinks + " additional activation(s).");
   }
 
+  if (PUSH_VAPID_PUBLIC_KEY && PUSH_VAPID_PRIVATE_KEY) {
+    try {
+      webpush.setVapidDetails("https://haxnonroot.pages.dev/", PUSH_VAPID_PUBLIC_KEY, PUSH_VAPID_PRIVATE_KEY);
+      pushNotificationsReady = true;
+      console.log("[HAX_PUSH] Expiry reminders enabled (60-minute window, 15-minute repeat).");
+    } catch (error) {
+      console.error("[HAX_PUSH] VAPID configuration invalid:", error.message);
+    }
+  } else {
+    console.warn("[HAX_PUSH] VAPID keys are not configured; push reminders are disabled.");
+  }
+
   app.listen(PORT, () => console.log("HAX_RESELLER listening on port " + PORT));
+  const pushTimer = setInterval(() => { runExpiryPushScheduler().catch(() => {}); }, 60 * 1000);
+  pushTimer.unref();
+  setTimeout(() => { runExpiryPushScheduler().catch(() => {}); }, 15000).unref();
   const securityTimer = setInterval(() => { runSecurityMaintenance().catch(() => {}); }, 60 * 60 * 1000);
   securityTimer.unref();
   setTimeout(() => { runSecurityMaintenance().catch(() => {}); }, 15000).unref();
