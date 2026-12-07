@@ -141,20 +141,45 @@ app.use(cors({
 app.use(express.json({ limit: "20kb", strict: true }));
 app.use(express.urlencoded({ extended: false, limit: "20kb" }));
 
+const clientRateLimitKey = req => crypto.createHash("sha256")
+  .update(requestClientIp(req) || req.ip || "unknown")
+  .digest("hex").slice(0, 32);
+
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 300,
   standardHeaders: "draft-7",
   legacyHeaders: false,
-  // Use the edge-forwarded visitor IP when Cloudflare supplies the visitor identity.
-  // This prevents all visitors behind the Worker from sharing one Railway egress bucket.
-  keyGenerator: req => crypto.createHash("sha256")
-    .update(requestClientIp(req) || req.ip || "unknown")
-    .digest("hex").slice(0, 32),
-  skip: req => req.path === "/health" || req.path.startsWith("/private/subscription/") || req.path.startsWith("/private/subscription-config/") || req.path.startsWith("/private/bot-storage"),
+  // Public heartbeat/visit traffic has dedicated limits below; it must not
+  // consume the same quota used by key validation and account operations.
+  keyGenerator: clientRateLimitKey,
+  skip: req => req.path === "/health" ||
+    req.path === "/public/maintenance" ||
+    req.path === "/public/site/visit" ||
+    req.path.startsWith("/private/subscription/") ||
+    req.path.startsWith("/private/subscription-config/") ||
+    req.path.startsWith("/private/bot-storage"),
   message: { error: "طلبات كثيرة من هذا الاتصال. حاول بعد قليل." }
 });
 app.use("/api", apiLimiter);
+
+const publicMaintenanceLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 300,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: clientRateLimitKey,
+  message: { error: "طلبات حالة الموقع كثيرة من هذه الشبكة. حاول بعد قليل." }
+});
+
+const publicSiteVisitLimiter = rateLimit({
+  windowMs: 5 * 60 * 1000,
+  limit: 120,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: clientRateLimitKey,
+  message: { error: "طلبات تسجيل الزيارة كثيرة من هذه الشبكة. حاول بعد قليل." }
+});
 app.use("/api", (_req, res, next) => {
   res.setHeader("Cache-Control", "no-store, max-age=0");
   res.setHeader("Pragma", "no-cache");
@@ -1542,7 +1567,7 @@ app.get("/api/admin/security/health", requireAuth("admin"), securityLimiter, asy
 
 app.use(securityRequestAudit);
 
-app.get("/api/public/site/visit", publicSiteProxyGate, async (req, res, next) => {
+app.get("/api/public/site/visit", publicSiteVisitLimiter, publicSiteProxyGate, async (req, res, next) => {
   try {
     const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(visitorId)) {
@@ -2173,7 +2198,7 @@ app.patch("/api/admin/settings/maintenance", requireAuth("admin"), async (req, r
   res.json({ ok: true, maintenance });
 });
 
-app.get("/api/public/maintenance", siteIpGate, async (_req, res) => {
+app.get("/api/public/maintenance", publicMaintenanceLimiter, siteIpGate, async (_req, res) => {
   const store = await readStore();
   res.json({ maintenance: store.settings.maintenance });
 });
