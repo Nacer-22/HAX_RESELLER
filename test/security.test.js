@@ -5,7 +5,7 @@ const assert = require("node:assert/strict");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const {
-  MAX_AUDIT_LOGS, parseBackupKey, sanitizeAuditMetadata, appendAuditLog,
+  MAX_AUDIT_LOGS, isVpnOrProxyResult, parseBackupKey, sanitizeAuditMetadata, appendAuditLog,
   encryptBackup, decryptBackup, unlinkKey
 } = require("../security-utils");
 
@@ -70,4 +70,26 @@ test("unlink removes binding and only clears distribution ban, preserving manual
   const two = unlinkKey(store, "manual");
   assert.equal(two.key.isActive, false);
   assert.equal(two.key.banReason, "manual_admin");
+});
+
+
+test("VPN detector recognizes explicit VPN, proxy, Tor and relay flags", () => {
+  assert.equal(isVpnOrProxyResult({ is_vpn: true }), true);
+  assert.equal(isVpnOrProxyResult({ is_proxy: true }), true);
+  assert.equal(isVpnOrProxyResult({ is_tor: true }), true);
+  assert.equal(isVpnOrProxyResult({ is_relay: true }), true);
+});
+
+test("VPN detector recognizes documented VPN verdict threshold and Tor exit signals", () => {
+  assert.equal(isVpnOrProxyResult({ verdict: "vpn_detected", score: 0.99 }), true);
+  assert.equal(isVpnOrProxyResult({ verdict: "vpn_likely", score: 0.60 }), true);
+  assert.equal(isVpnOrProxyResult({ verdict: "vpn_likely", score: 0.59 }), false);
+  assert.equal(isVpnOrProxyResult({ signals: [{ type: "tor_exit", matched: true }] }), true);
+});
+
+test("VPN detector does not block a clean or hosting-only IP", () => {
+  assert.equal(isVpnOrProxyResult({ verdict: "clean", score: 0, is_vpn: false, is_hosting: true }), false);
+  assert.equal(isVpnOrProxyResult({ verdict: "suspicious", score: 0.55, is_vpn: false }), false);
+  assert.equal(isVpnOrProxyResult(null), false);
+  assert.equal(isVpnOrProxyResult("vpn_detected"), false);
 });
