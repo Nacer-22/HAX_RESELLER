@@ -109,8 +109,33 @@ function unlinkKey(store, keyId) {
   return { key, removed };
 }
 
+function isVpnOrProxyResult(data) {
+  const source = data && typeof data === "object" && !Array.isArray(data) ? data : {};
+  const ipInfo = source.ip_info && typeof source.ip_info === "object" && !Array.isArray(source.ip_info)
+    ? source.ip_info : {};
+  const verdict = String(source.verdict || "").toLowerCase();
+  const score = Number(source.score);
+  const signals = Array.isArray(source.signals)
+    ? source.signals.filter(item => item && typeof item === "object" && item.matched === true)
+      .map(item => String(item.type || "").toLowerCase())
+    : [];
+
+  return source.is_vpn === true ||
+    source.is_proxy === true ||
+    source.is_tor === true ||
+    source.is_relay === true ||
+    ipInfo.is_vpn === true ||
+    ipInfo.is_proxy === true ||
+    ipInfo.is_tor === true ||
+    ipInfo.is_relay === true ||
+    verdict === "vpn_detected" ||
+    (verdict === "vpn_likely" && Number.isFinite(score) && score >= 0.60) ||
+    signals.includes("tor_exit");
+}
+
 module.exports = {
   MAX_AUDIT_LOGS,
+  isVpnOrProxyResult,
   parseBackupKey,
   sanitizeAuditMetadata,
   createAuditRecord,
