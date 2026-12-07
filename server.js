@@ -121,11 +121,19 @@ const normalizeOrigin = value => {
 const websiteOrigins = [
   "https://haxnonroot.rf.gd",
   "https://www.haxnonroot.rf.gd",
+  "https://haxnonroot.pages.dev",
   "https://nacer-22.github.io",
   "https://haxreseller-production.up.railway.app",
   "https://haxpassword-production.up.railway.app"
 ];
+const directWebsiteOrigins = new Set(websiteOrigins.map(normalizeOrigin).filter(Boolean));
 const trustedOrigins = new Set([...allowedOrigins, ...websiteOrigins].map(normalizeOrigin).filter(Boolean));
+
+function isTrustedDirectWebsiteRequest(req) {
+  const origin = normalizeOrigin(req.get("origin") || "");
+  const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
+  return directWebsiteOrigins.has(origin) && /^[A-Za-z0-9_-]{16,128}$/.test(visitorId);
+}
 
 app.use(cors({
   origin(origin, callback) {
@@ -134,7 +142,7 @@ app.use(cors({
     return callback(new Error("Origin is not allowed by CORS."));
   },
   methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-Hax-Visitor-ID"],
   maxAge: 600,
   optionsSuccessStatus: 204
 }));
@@ -993,8 +1001,11 @@ app.use(async (req, res, next) => {
     }
 
     req.haxClientIp = requestClientIp(req);
-    const visitorId = (siteProxySecretMatches(req.get("x-hax-proxy-secret")) || hasPublicSiteProxyHeaders(req))
-      ? String(req.get("x-hax-visitor-id") || "").trim() : "";
+    const visitorId = (
+      siteProxySecretMatches(req.get("x-hax-proxy-secret")) ||
+      hasPublicSiteProxyHeaders(req) ||
+      isTrustedDirectWebsiteRequest(req)
+    ) ? String(req.get("x-hax-visitor-id") || "").trim() : "";
     req.haxVisitorHash = /^[A-Za-z0-9_-]{16,128}$/.test(visitorId) ? sha256(visitorId) : null;
     // A banned public IP must not lock the owner out of the admin system.
     // Allow the rate-limited admin login endpoint so valid credentials can be
@@ -1043,7 +1054,10 @@ app.use(async (req, res, next) => {
 });
 
 function publicSiteProxyGate(req, res, next) {
-  const ip = String(req.get("x-hax-client-ip") || "").trim();
+  // In direct Pages-to-Railway fallback mode, derive the client IP from Express'
+  // trusted Railway proxy chain instead of accepting a browser-supplied IP.
+  const directWebsite = isTrustedDirectWebsiteRequest(req);
+  const ip = String(req.get("x-hax-client-ip") || (directWebsite ? requestClientIp(req) : "")).trim();
   if (!net.isIP(ip)) return res.status(400).json({ error: "عنوان IP غير صالح." });
   const visitorId = String(req.get("x-hax-visitor-id") || "").trim();
   if (!/^[A-Za-z0-9_-]{16,128}$/.test(visitorId)) {
@@ -1077,11 +1091,11 @@ function siteAccessGate(req, res, next) {
 }
 
 async function siteIpGate(req, res, next) {
-  // Accept either the legacy shared-secret proxy or Cloudflare's public visitor headers.
-  // Public visitor headers are not cryptographically authenticated; administrative
-  // security-management routes continue to use the secret-protected siteProxyGate.
+  // Accept the legacy shared-secret proxy, the existing Pages Worker visitor
+  // headers, or the narrowly allowlisted direct Pages-to-Railway fallback.
   const hasLegacySecret = Boolean(req.get("x-hax-proxy-secret"));
-  if (!hasLegacySecret && !hasPublicSiteProxyHeaders(req)) return next();
+  const hasDirectWebsite = isTrustedDirectWebsiteRequest(req);
+  if (!hasLegacySecret && !hasPublicSiteProxyHeaders(req) && !hasDirectWebsite) return next();
   const gate = hasLegacySecret ? siteProxyGate : publicSiteProxyGate;
 
   return gate(req, res, async () => {
