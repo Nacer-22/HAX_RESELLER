@@ -13,7 +13,7 @@ const net = require("node:net");
 const fs = require("fs/promises");
 const path = require("path");
 const {
-  parseBackupKey, appendAuditLog, encryptBackup, decryptBackup, unlinkKey
+  parseBackupKey, appendAuditLog, encryptBackup, decryptBackup, unlinkKey, isVpnOrProxyResult
 } = require("./security-utils");
 
 const app = express();
@@ -720,11 +720,7 @@ async function inspectVpnIp(ip, userAgent = "") {
     const matchedSignals = Array.isArray(data.signals)
       ? data.signals.filter(item => item && item.matched === true).map(item => String(item.type || ""))
       : [];
-    const isVpn = data.is_vpn === true || ipInfo.is_vpn === true ||
-      verdict === "vpn_detected" ||
-      (verdict === "vpn_likely" && score >= 0.90 && confidence >= 0.85) ||
-      ipInfo.is_proxy === true ||
-      matchedSignals.includes("tor_exit");
+    const isVpn = isVpnOrProxyResult(data);
     return {
       checked: true,
       isVpn,
