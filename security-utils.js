@@ -6,6 +6,57 @@ const zlib = require("node:zlib");
 const MAX_AUDIT_LOGS = 10000;
 const BACKUP_MAGIC = Buffer.from("HAXBK1", "ascii");
 
+const AUTO_SITE_BAN_DURATION_MS = 30 * 60 * 1000;
+
+function isActiveSiteBan(ban, now = Date.now()) {
+  if (!ban || ban.active === false) return false;
+  const expiresAt = ban.expiresAt ? Date.parse(ban.expiresAt) : NaN;
+  if (Number.isFinite(expiresAt)) return expiresAt > now;
+
+  // Legacy automatic bans used to be permanent. Expire those old records too,
+  // so a false positive cannot lock a visitor out forever.
+  if (ban.type === "automatic_attack") {
+    const createdAt = Date.parse(ban.createdAt || "");
+    return Number.isFinite(createdAt) && createdAt + AUTO_SITE_BAN_DURATION_MS > now;
+  }
+  return true;
+}
+
+function isSiteBanMatch(store, ip, visitorHash = null, now = Date.now()) {
+  const bans = Array.isArray(store?.siteBans) ? store.siteBans : [];
+  const normalizedIp = String(ip || "").trim();
+  const normalizedVisitorHash = String(visitorHash || "");
+
+  return bans.some(ban => {
+    if (!isActiveSiteBan(ban, now)) return false;
+    const visitorMatches = Boolean(normalizedVisitorHash) && (
+      String(ban.visitorHash || "") === normalizedVisitorHash ||
+      (Array.isArray(ban.visitorHashes) && ban.visitorHashes.includes(normalizedVisitorHash))
+    );
+
+    // Automatic attack blocks are scoped to the browser identity, never the
+    // shared public IP (mobile carriers and Wi-Fi NAT can serve many customers).
+    if (ban.type === "automatic_attack") return visitorMatches;
+
+    return (normalizedIp && String(ban.ip || "").trim() === normalizedIp) || visitorMatches;
+  });
+}
+
+function shouldAutoBanVisitor(recentEvents, visitorHash) {
+  if (!visitorHash || !Array.isArray(recentEvents)) return false;
+  const strongEvents = recentEvents.filter(item =>
+    item && item.visitorHash === visitorHash &&
+    (item.severity === "high" || item.severity === "critical")
+  );
+  const criticalCount = strongEvents.filter(item => item.severity === "critical").length;
+  const categories = new Set(strongEvents.map(item => String(item.category || "")).filter(Boolean));
+
+  // One detection is logged and alerted, not enough to lock out a customer.
+  // Repeated critical detections, or a sustained multi-pattern attack, are required.
+  return criticalCount >= 3 || (strongEvents.length >= 6 && categories.size >= 2);
+}
+
+
 function parseBackupKey(value) {
   const raw = String(value || "").trim();
   return /^[a-f0-9]{64}$/i.test(raw) ? Buffer.from(raw, "hex") : null;
@@ -142,5 +193,9 @@ module.exports = {
   appendAuditLog,
   encryptBackup,
   decryptBackup,
-  unlinkKey
+  unlinkKey,
+  AUTO_SITE_BAN_DURATION_MS,
+  isActiveSiteBan,
+  isSiteBanMatch,
+  shouldAutoBanVisitor
 };
