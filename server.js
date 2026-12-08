@@ -13,7 +13,8 @@ const net = require("node:net");
 const fs = require("fs/promises");
 const path = require("path");
 const {
-  parseBackupKey, appendAuditLog, encryptBackup, decryptBackup, unlinkKey, isVpnOrProxyResult
+  parseBackupKey, appendAuditLog, encryptBackup, decryptBackup, unlinkKey, isVpnOrProxyResult,
+  AUTO_SITE_BAN_DURATION_MS, isActiveSiteBan, isSiteBanMatch, shouldAutoBanVisitor
 } = require("./security-utils");
 
 const app = express();
@@ -629,25 +630,7 @@ function siteProxySecretMatches(value) {
 }
 
 
-function isActiveSiteBan(ban) {
-  if (!ban || ban.active === false) return false;
-  const expiresAt = ban.expiresAt ? Date.parse(ban.expiresAt) : NaN;
-  return !Number.isFinite(expiresAt) || expiresAt > Date.now();
-}
-
 const SITE_BANNED_ACCESS_MESSAGE = "You are banned fake you🖕";
-
-function isSiteBanMatch(store, ip, visitorHash = null) {
-  const normalizedIp = String(ip || "").trim();
-  const normalizedVisitorHash = String(visitorHash || "");
-  return store.siteBans.some(ban => isActiveSiteBan(ban) && (
-    (net.isIP(normalizedIp) && String(ban.ip || "").trim() === normalizedIp) ||
-    (normalizedVisitorHash && (
-      String(ban.visitorHash || "") === normalizedVisitorHash ||
-      (Array.isArray(ban.visitorHashes) && ban.visitorHashes.includes(normalizedVisitorHash))
-    ))
-  ));
-}
 
 function isActivationSiteBanned(store, activation) {
   if (!activation) return false;
@@ -870,7 +853,9 @@ async function sendAttackTelegramAlert(record) {
     "المصدر: " + String(record.origin || "غير متاح"),
     "الحالة: HTTP " + String(record.statusCode || 0),
     "الوقت: " + String(record.at || new Date().toISOString()),
-    record.autoBanned ? "⛔ تم الحظر تلقائياً بشكل دائم." : "تم تسجيل المحاولة للمراجعة."
+    record.autoBanned
+      ? "⛔ تم تقييد معرّف المتصفح تلقائياً بشكل مؤقت حتى " + String(record.banExpiresAt || "وقت غير محدد") + "."
+      : "تم تسجيل المحاولة للمراجعة."
   ].join(String.fromCharCode(10));
   const chats = TELEGRAM_CHAT_IDS.split(",").map(value => value.trim()).filter(validTelegramChatId);
   const results = await Promise.allSettled(chats.map(chat_id => fetch(
@@ -940,33 +925,33 @@ async function recordSecurityAttack(req, detection, statusCode, source = "HAX_RE
     };
     store.securityAttacks.unshift(event);
     store.securityAttacks = store.securityAttacks.slice(0, 20000);
-    const recent = store.securityAttacks.filter(item =>
-      item.ip === ip && Date.parse(item.at || "") >= now - 10 * 60 * 1000
-    );
-    const repeatedAuthFailures = store.auditLogs.filter(item =>
-      item.eventType === "admin_login_failed" && item.metadata?.ip === ip &&
-      Date.parse(item.at || "") >= now - 10 * 60 * 1000
-    ).length;
-    const shouldBan = detection.severity === "critical" ||
-      recent.filter(item => item.severity !== "info").length >= 6 ||
-      repeatedAuthFailures >= 5;
+    const recent = visitorHash ? store.securityAttacks.filter(item =>
+      item.visitorHash === visitorHash && Date.parse(item.at || "") >= now - 10 * 60 * 1000
+    ) : [];
+    const shouldBan = shouldAutoBanVisitor(recent, visitorHash);
     let ban = null;
     if (shouldBan) {
-      ban = store.siteBans.find(item => isActiveSiteBan(item) && item.ip === ip);
+      const expiresAt = new Date(now + AUTO_SITE_BAN_DURATION_MS).toISOString();
+      ban = store.siteBans.find(item =>
+        item.type === "automatic_attack" &&
+        isActiveSiteBan(item) &&
+        item.visitorHash === visitorHash
+      );
       if (!ban) {
         ban = {
           id: newId(), type: "automatic_attack", ip, visitorHash,
-          reason: "حظر تلقائي: " + detection.category, source, active: true,
-          createdAt: at
+          reason: "تقييد تلقائي مؤقت: " + detection.category, source, active: true,
+          createdAt: at, expiresAt
         };
         store.siteBans.unshift(ban);
         store.siteBans = store.siteBans.slice(0, 5000);
-      } else if (ban.expiresAt) {
-        // Once an IP meets the automatic security-ban threshold, keep its ban permanent.
-        delete ban.expiresAt;
+      } else {
+        ban.ip = ip;
+        ban.expiresAt = expiresAt;
+        ban.reason = "تقييد تلقائي مؤقت: " + detection.category;
       }
       event.autoBanned = true;
-      event.banExpiresAt = null;
+      event.banExpiresAt = expiresAt;
     }
     return { event, shouldAlert: options.forceAlert === true || detection.severity === "critical" || Boolean(ban) };
   });
@@ -1097,9 +1082,8 @@ async function siteIpGate(req, res, next) {
   return gate(req, res, async () => {
     try {
       const store = await readStore();
-      const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
-        (item.ip === req.haxSiteIp || (req.haxVisitorHash && item.visitorHash === req.haxVisitorHash)));
-      if (ban) {
+      const banned = isSiteBanMatch(store, req.haxSiteIp, req.haxVisitorHash);
+      if (banned) {
         return res.status(403).json({
           blocked: true, reason: "site_ip_banned",
           error: "تم حظر هذا الاتصال من موقع HAX_NON_ROOT."
@@ -1598,8 +1582,7 @@ app.get("/api/public/site/visit", publicSiteVisitLimiter, publicSiteProxyGate, a
     // A pre-existing IP or visitor-identity ban always wins, including after
     // the visitor turns a VPN off and returns to the original public IP.
     const previousStore = await readStore();
-    const existingBan = previousStore.siteBans.find(item => isActiveSiteBan(item) &&
-      (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
+    const existingBan = isSiteBanMatch(previousStore, req.haxSiteIp, visitorHash);
     if (existingBan) {
       return res.status(403).json({
         blocked: true, reason: "site_ip_banned",
@@ -1609,9 +1592,8 @@ app.get("/api/public/site/visit", publicSiteVisitLimiter, publicSiteProxyGate, a
 
     const vpn = await inspectVpnIp(req.haxSiteIp, userAgent);
     const result = await mutateStore(store => {
-      const ban = store.siteBans.find(item => isActiveSiteBan(item) &&
-        (item.ip === req.haxSiteIp || item.visitorHash === visitorHash));
-      if (ban) return { blocked: true, reason: "site_ip_banned" };
+      const banned = isSiteBanMatch(store, req.haxSiteIp, visitorHash);
+      if (banned) return { blocked: true, reason: "site_ip_banned" };
 
       let visitor = store.siteVisitors.find(item => item.visitorHash === visitorHash);
       const isNewVisitor = !visitor;
