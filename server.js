@@ -47,6 +47,7 @@ const BOT_STORAGE_FILE = path.join(path.dirname(DATA_FILE), "hax_bot_storage.jso
 const BOT_STORAGE_MAX_BYTES = 8 * 1024 * 1024;
 const SUBSCRIPTION_PUBLIC_BASE_URL = String(process.env.SUBSCRIPTION_PUBLIC_BASE_URL || "").replace(/\/+$/, "");
 const HAX_SITE_PROXY_SECRET = process.env.HAX_SITE_PROXY_SECRET || "";
+const HAPP_SITE_GATEWAY_SECRET = String(process.env.HAPP_SITE_GATEWAY_SECRET || "").trim();
 const SUBSCRIPTION_CONFIG_FILE = process.env.SUBSCRIPTION_CONFIG_FILE || "7WAY.json";
 const GITHUB_CONFIG_TOKEN = process.env.GITHUB_CONFIG_TOKEN || "";
 const SUBSCRIPTION_CONFIG_GITHUB_REPO = "Nacer-22/HAX_NON_ROOT";
@@ -287,7 +288,7 @@ function getDurationInfo(value) {
 }
 
 const defaultSettings = () => ({ basePrice: 1, maintenance: { client: false, reseller: false, clientStartedAt: null }, adminPasswordHash: "", adminSessionVersion: 0, adminPasswordChangedAt: null });
-const emptyStore = () => ({ resellers: [], keys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], siteVisitors: [], siteBans: [], securityAttacks: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
+const emptyStore = () => ({ resellers: [], keys: [], happSiteKeys: [], activations: [], claimSessions: [], offerwallTransactions: [], auditLogs: [], siteVisitors: [], siteBans: [], securityAttacks: [], settings: defaultSettings(), createdAt: new Date().toISOString() });
 let queue = Promise.resolve();
 
 async function readStore() {
@@ -297,6 +298,8 @@ async function readStore() {
     return {
       resellers: Array.isArray(parsed.resellers) ? parsed.resellers : [],
       keys: Array.isArray(parsed.keys) ? parsed.keys : [],
+      // Separate product namespace: HAPP decoder access codes never enter reseller/HAX keys.
+      happSiteKeys: Array.isArray(parsed.happSiteKeys) ? parsed.happSiteKeys : [],
       activations: Array.isArray(parsed.activations) ? parsed.activations : [],
       claimSessions: Array.isArray(parsed.claimSessions) ? parsed.claimSessions : [],
       offerwallTransactions: Array.isArray(parsed.offerwallTransactions) ? parsed.offerwallTransactions : [],
@@ -349,6 +352,31 @@ const newCode = prefix => prefix + "-" + crypto.randomBytes(9).toString("hex").t
 const newLicenseCode = () => { const raw = crypto.randomBytes(12).toString("hex").toUpperCase(); return `Nacer-${raw.slice(0, 8)}_${raw.slice(8, 16)}-${raw.slice(16, 24)}`; };
 const normalizeLicenseCode = value => String(value || "").normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "").replace(/[^A-Za-z0-9]/g, "").toUpperCase();
 const isSupportedLicenseCode = value => /^NACER(?:[A-F0-9]{12}|[A-F0-9]{24})$/.test(value) || /^HAXK[A-F0-9]{18}$/.test(value);
+
+// HAPP REDLINE site-only access codes. These are stored as hashes and are not
+// mixed into `store.keys`, so reseller endpoints and existing HAX products never see them.
+const HAPP_SITE_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function newHappSiteCode() {
+  let raw = "";
+  while (raw.length < 8) {
+    const byte = crypto.randomBytes(1)[0];
+    if (byte < 256 - (256 % HAPP_SITE_CODE_ALPHABET.length)) raw += HAPP_SITE_CODE_ALPHABET[byte % HAPP_SITE_CODE_ALPHABET.length];
+  }
+  return "HAX-" + raw.slice(0, 4) + "-" + raw.slice(4);
+}
+const normalizeHappSiteCode = value => String(value || "").normalize("NFKC").trim().toUpperCase();
+const isHappSiteCode = value => /^HAX-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(value);
+function happSiteGatewayAuth(req, res, next) {
+  if (HAPP_SITE_GATEWAY_SECRET.length < 48) {
+    return res.status(503).json({ error: "HAPP site gateway is not configured." });
+  }
+  const actual = Buffer.from(String(req.get("x-happ-site-gateway-secret") || ""), "utf8");
+  const expected = Buffer.from(HAPP_SITE_GATEWAY_SECRET, "utf8");
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    return res.status(404).json({ error: "Not found" });
+  }
+  return next();
+}
 
 const SUPPORTED_SUBSCRIPTION_FILES = new Set(["7WAY.json", "Nacer.json", "Subscrip.json", "subscription.json"]);
 const SUBSCRIPTION_TOKEN_KEY = crypto.createHash("sha256").update(SUBSCRIPTION_INTERNAL_SECRET, "utf8").digest();
@@ -2596,6 +2624,118 @@ app.delete("/api/admin/resellers/:id", requireAuth("admin"), async (req, res) =>
   res.json({ ok: true });
 });
 
+// HAPP REDLINE access keys: administrator-only and isolated from ordinary HAX/reseller keys.
+app.get("/api/admin/happ-site/keys", requireAuth("admin"), securityLimiter, async (_req, res) => {
+  const store = await readStore();
+  const keys = store.happSiteKeys.slice()
+    .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
+    .map(key => ({
+      id: key.id,
+      codePreview: "HAX-••••-••••-" + String(key.codeSuffix || "----"),
+      codeSuffix: String(key.codeSuffix || "----"),
+      durationMs: key.durationMs,
+      durationLabel: key.durationLabel,
+      createdAt: key.createdAt,
+      firstActivatedAt: key.firstActivatedAt || null,
+      expiresAt: key.expiresAt || null,
+      lastSeenAt: key.lastSeenAt || null,
+      isActive: key.isActive !== false,
+      started: Boolean(key.firstActivatedAt),
+      status: key.isActive === false ? "STOPPED" :
+        (!key.expiresAt ? "NOT_STARTED" : (Date.parse(key.expiresAt) <= Date.now() ? "EXPIRED" : "ACTIVE"))
+    }));
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ keys });
+});
+
+app.post("/api/admin/happ-site/keys", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const durationMs = Number(req.body?.durationMs);
+  const durationInfo = getDurationInfo(durationMs);
+  const quantity = Number(req.body?.quantity);
+  if (!durationInfo) return res.status(400).json({ error: "المدة يجب أن تكون من ثانية واحدة إلى 365 يوماً." });
+  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+    return res.status(400).json({ error: "الكمية يجب أن تكون بين 1 و50." });
+  }
+
+  const created = await mutateStore(store => {
+    const existingHashes = new Set(store.happSiteKeys.map(item => item.codeHash));
+    const keys = [];
+    for (let i = 0; i < quantity; i++) {
+      let code = "", codeHash = "";
+      do {
+        code = newHappSiteCode();
+        codeHash = sha256(code);
+      } while (existingHashes.has(codeHash));
+      existingHashes.add(codeHash);
+      const key = {
+        id: newId(),
+        codeHash,
+        codeSuffix: code.slice(-4),
+        durationMs: durationInfo.durationMs,
+        durationLabel: durationInfo.label,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+        createdBy: String(req.auth.sub || "admin"),
+        firstActivatedAt: null,
+        expiresAt: null,
+        deviceHash: null,
+        lastSeenAt: null
+      };
+      store.happSiteKeys.push(key);
+      keys.push({ id: key.id, code, durationLabel: key.durationLabel, createdAt: key.createdAt });
+    }
+    return keys;
+  });
+
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub,
+    eventType: "happ_site_keys_created", targetType: "happ_site",
+    metadata: { quantity: created.length, durationMs }
+  });
+  res.status(201).json({ keys: created });
+});
+
+app.patch("/api/admin/happ-site/keys/:id", requireAuth("admin"), securityLimiter, async (req, res) => {
+  if (typeof req.body?.isActive !== "boolean") {
+    return res.status(400).json({ error: "حالة المفتاح غير صالحة." });
+  }
+  const updated = await mutateStore(store => {
+    const key = store.happSiteKeys.find(item => item.id === req.params.id);
+    if (!key) return null;
+    if (req.body.isActive === true && key.expiresAt && Date.parse(key.expiresAt) <= Date.now()) {
+      return { expired: true };
+    }
+    key.isActive = req.body.isActive;
+    key.updatedAt = new Date().toISOString();
+    return { id: key.id, isActive: key.isActive, codeSuffix: key.codeSuffix };
+  });
+  if (!updated) return res.status(404).json({ error: "مفتاح موقع HAPP غير موجود." });
+  if (updated.expired) return res.status(409).json({ error: "انتهت صلاحية المفتاح ولا يمكن إعادة تفعيله." });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub,
+    eventType: updated.isActive ? "happ_site_key_enabled" : "happ_site_key_disabled",
+    targetType: "happ_site_key", targetId: req.params.id,
+    metadata: { keySuffix: updated.codeSuffix }
+  });
+  res.json({ ok: true, key: updated });
+});
+
+app.delete("/api/admin/happ-site/keys/:id", requireAuth("admin"), securityLimiter, async (req, res) => {
+  const deleted = await mutateStore(store => {
+    const index = store.happSiteKeys.findIndex(item => item.id === req.params.id);
+    if (index < 0) return null;
+    const [key] = store.happSiteKeys.splice(index, 1);
+    return { codeSuffix: key.codeSuffix };
+  });
+  if (!deleted) return res.status(404).json({ error: "مفتاح موقع HAPP غير موجود." });
+  await recordSecurityEvent({
+    actorRole: "admin", actorId: req.auth.sub,
+    eventType: "happ_site_key_deleted", targetType: "happ_site_key", targetId: req.params.id,
+    metadata: { keySuffix: deleted.codeSuffix }
+  });
+  res.json({ ok: true });
+});
+
 app.get("/api/admin/keys", requireAuth("admin"), async (_req, res) => {
   const store = await readStore();
   const keys = store.keys.slice().sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))).map(key => {
@@ -2806,6 +2946,15 @@ const verifyLimiter = rateLimit({
   message: { valid: false, reason: "too_many_requests" }
 });
 
+const happSiteVerifyLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  keyGenerator: clientRateLimitKey,
+  message: { valid: false, reason: "too_many_requests" }
+});
+
 app.post("/api/check", verifyLimiter, siteIpGate, async (req, res) => {
   const code = normalizeLicenseCode(req.body?.code);
   if (!isSupportedLicenseCode(code)) return res.json({ valid: false, reason: "invalid_format" });
@@ -2983,6 +3132,68 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     filename: decision.filename,
     expires_at: decision.expires_at,
     key_suffix: decision.key_suffix
+  });
+});
+
+// HAPP REDLINE site-only verification. It does not issue HAX subscription URLs.
+app.post("/api/public/happ-site/verify", happSiteGatewayAuth, happSiteVerifyLimiter, siteIpGate, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store, max-age=0");
+  const code = normalizeHappSiteCode(req.body?.code);
+  const deviceId = String(req.body?.device_id || "").trim();
+  if (!isHappSiteCode(code)) return res.json({ valid: false, reason: "invalid_format" });
+  if (deviceId.length < 16 || deviceId.length > 128 || !/^[A-Za-z0-9_-]+$/.test(deviceId)) {
+    return res.json({ valid: false, reason: "missing_params" });
+  }
+
+  const codeHash = sha256(code);
+  const deviceHash = sha256(deviceId);
+  const decision = await mutateStore(store => {
+    const key = store.happSiteKeys.find(item => item.codeHash === codeHash);
+    if (!key) return { valid: false, reason: "code_not_found" };
+    if (key.isActive === false) return { valid: false, reason: "code_disabled", keySuffix: key.codeSuffix };
+    const now = Date.now();
+    if (key.expiresAt && Date.parse(key.expiresAt) <= now) {
+      return { valid: false, reason: "code_expired", keySuffix: key.codeSuffix };
+    }
+    if (key.deviceHash && key.deviceHash !== deviceHash) {
+      return { valid: false, reason: "key_locked_another_device", keySuffix: key.codeSuffix, keyId: key.id };
+    }
+    if (!key.deviceHash) {
+      key.deviceHash = deviceHash;
+      key.firstActivatedAt = new Date(now).toISOString();
+      key.expiresAt = new Date(now + Number(key.durationMs || 0)).toISOString();
+    }
+    key.lastSeenAt = new Date(now).toISOString();
+    return {
+      valid: true,
+      expires_at: key.expiresAt,
+      started: true,
+      duration_label: key.durationLabel
+    };
+  });
+
+  if (!decision.valid) {
+    const reason = String(decision.reason || "verification_failed");
+    const eventType = reason === "key_locked_another_device"
+      ? "happ_site_key_device_mismatch"
+      : "happ_site_key_invalid_attempt";
+    await recordSecurityEvent({
+      actorRole: "client",
+      eventType,
+      targetType: "happ_site_key",
+      targetId: decision.keyId || null,
+      metadata: { keySuffix: String(decision.keySuffix || code.slice(-4)), reason },
+      notify: reason === "key_locked_another_device",
+      alertOnRepeated: reason !== "key_locked_another_device"
+    });
+    return res.json({ valid: false, reason });
+  }
+
+  return res.json({
+    valid: true,
+    expires_at: decision.expires_at,
+    started: decision.started,
+    duration_label: decision.duration_label
   });
 });
 
