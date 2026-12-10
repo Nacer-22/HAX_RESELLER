@@ -537,6 +537,7 @@ async function sendTelegramSecurityAlert(record) {
     happ_hwid_mismatch: "محاولة مشاركة اشتراك من جهاز آخر",
     happ_site_key_device_mismatch: "محاولة استخدام كود موقع HAPP على جهاز ثانٍ",
     happ_site_key_invalid_attempt: "محاولات إدخال أكواد HAPP غير صالحة",
+    happ_site_key_activated: "تم تفعيل كود موقع HAPP لأول مرة",
     key_locked_another_device: "محاولة إدخال المفتاح من جهاز آخر",
     key_disabled: "تم إيقاف مفتاح",
     repeated_invalid_access: "تكررت محاولات وصول غير صالحة"
@@ -3165,7 +3166,8 @@ app.post("/api/public/happ-site/verify", happSiteGatewayAuth, happSiteVerifyLimi
     if (key.deviceHash && key.deviceHash !== deviceHash) {
       return { valid: false, reason: "key_locked_another_device", keySuffix: key.codeSuffix, keyId: key.id };
     }
-    if (!key.deviceHash) {
+    const firstActivation = !key.deviceHash;
+    if (firstActivation) {
       key.deviceHash = deviceHash;
       key.firstActivatedAt = new Date(now).toISOString();
       key.expiresAt = new Date(now + Number(key.durationMs || 0)).toISOString();
@@ -3173,6 +3175,9 @@ app.post("/api/public/happ-site/verify", happSiteGatewayAuth, happSiteVerifyLimi
     key.lastSeenAt = new Date(now).toISOString();
     return {
       valid: true,
+      firstActivation,
+      keyId: key.id,
+      keySuffix: key.codeSuffix,
       expires_at: key.expiresAt,
       started: true,
       duration_label: key.durationLabel
@@ -3196,6 +3201,15 @@ app.post("/api/public/happ-site/verify", happSiteGatewayAuth, happSiteVerifyLimi
     return res.json({ valid: false, reason });
   }
 
+  if (decision.firstActivation) {
+    await recordSecurityEvent({
+      actorRole: "client",
+      eventType: "happ_site_key_activated",
+      targetType: "happ_site_key",
+      targetId: decision.keyId,
+      metadata: { keySuffix: String(decision.keySuffix || "") }
+    });
+  }
   return res.json({
     valid: true,
     expires_at: decision.expires_at,
