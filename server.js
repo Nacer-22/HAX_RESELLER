@@ -366,6 +366,8 @@ function newHappSiteCode() {
 }
 const normalizeHappSiteCode = value => String(value || "").normalize("NFKC").trim().toUpperCase();
 const isHappSiteCode = value => /^HAX-[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(value);
+// A server-secret HMAC prevents offline guessing from a copied data file.
+const happSiteCodeHash = value => crypto.createHmac("sha256", JWT_SECRET).update(String(value)).digest("hex");
 function happSiteGatewayAuth(req, res, next) {
   if (HAPP_SITE_GATEWAY_SECRET.length < 48) {
     return res.status(503).json({ error: "HAPP site gateway is not configured." });
@@ -2669,7 +2671,7 @@ app.post("/api/admin/happ-site/keys", requireAuth("admin"), securityLimiter, asy
       let code = "", codeHash = "";
       do {
         code = newHappSiteCode();
-        codeHash = sha256(code);
+        codeHash = happSiteCodeHash(code);
       } while (existingHashes.has(codeHash));
       existingHashes.add(codeHash);
       const key = {
@@ -3150,7 +3152,7 @@ app.post("/api/public/happ-site/verify", happSiteGatewayAuth, happSiteVerifyLimi
     return res.json({ valid: false, reason: "missing_params" });
   }
 
-  const codeHash = sha256(code);
+  const codeHash = happSiteCodeHash(code);
   const deviceHash = sha256(deviceId);
   const decision = await mutateStore(store => {
     const key = store.happSiteKeys.find(item => item.codeHash === codeHash);
