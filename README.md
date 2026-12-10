@@ -138,3 +138,26 @@ TELEGRAM_CHAT_IDS=${{HAX_BOT.ADMIN_IDS}}
 
 إذا كان `HAX_SITE_PROXY_SECRET` مستخدماً بالفعل بين خدمتي `HAX_PASSWORD` و`HAX_RESELLER`، اتركه في Railway حتى لا تتعطل أدوات الإدارة الداخلية. لا تحتاج إلى نسخ هذا السر إلى Cloudflare Pages.
 
+
+
+## مفاتيح HAPP REDLINE الخاصة بالموقع
+
+يوفر هذا الإصدار مساحة مفاتيح منفصلة لموقع HAPP REDLINE بصيغة `HAX-XXXX-XXXX`، ولا يضيف هذه المفاتيح إلى `store.keys`. لذلك:
+- لا تظهر في واجهات `/api/admin/keys` أو `/api/reseller/keys`.
+- لا يستطيع الموزعون إنشاءها أو رؤيتها أو استخدامها لتطبيق HAX_NON_ROOT.
+- تنشئها لوحة المدير فقط، أو بوت Telegram من زر **مفاتيح موقع HAPP REDLINE** المخصص للمديرين.
+- مدة الصلاحية تبدأ من أول تفعيل، ويرتبط المفتاح بأول جهاز يستخدمه.
+- يخزن الخادم بصمة SHA-256 للرمز ولا يخزن الرمز الخام؛ يظهر الرمز الكامل مرة واحدة عند الإنشاء فقط.
+- يستطيع المدير عرض حالة المفتاح وإيقافه أو إعادة تفعيله قبل الانتهاء أو حذفه.
+
+### واجهات HAPP
+
+- `POST /api/admin/happ-site/keys` إنشاء 1–50 مفتاحاً (مدير فقط؛ يعيد الأكواد مرة واحدة).
+- `GET /api/admin/happ-site/keys` قائمة مختصرة (مدير فقط؛ لا تعيد الأكواد الكاملة).
+- `PATCH /api/admin/happ-site/keys/:id` تفعيل/إيقاف مفتاح (مدير فقط).
+- `DELETE /api/admin/happ-site/keys/:id` حذف مفتاح (مدير فقط).
+- `POST /api/public/happ-site/verify` تحقق الموقع، محمي بسر بوابة مستقل وربط جهاز واحد.
+
+### إعداد بوابة Cloudflare
+
+أضف متغيراً سرياً باسم `HAPP_SITE_GATEWAY_SECRET` إلى خدمة `HAX_RESELLER` في Railway، ثم أضف القيمة نفسها كـ Secret باسم `HAPP_SITE_GATEWAY_SECRET` في إعدادات مشروع Cloudflare Pages الخاص بموقع HAPP REDLINE. يجب أن تكون القيمة عشوائية بطول لا يقل عن 48 حرفاً؛ يمكن توليدها محلياً عبر `openssl rand -hex 32`. لا تضعها في ملفات HTML/JS أو في GitHub. عند غياب هذا السر، يفشل مسار HAPP الجديد مغلقاً ولا يؤثر على مسارات HAX القديمة.
