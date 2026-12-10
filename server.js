@@ -498,7 +498,10 @@ async function recordSecurityEvent(event) {
     const record = appendAuditLog(store, event);
     const cutoff = Date.now() - 15 * 60 * 1000;
     const repeatedInvalid = event?.alertOnRepeated === true &&
-      store.auditLogs.filter(item => item.eventType === "invalid_key_attempt" && Date.parse(item.at || "") >= cutoff).length >= 5;
+      store.auditLogs.filter(item =>
+        ["invalid_key_attempt", "happ_site_key_invalid_attempt"].includes(item.eventType) &&
+        Date.parse(item.at || "") >= cutoff
+      ).length >= 5;
     return { record, shouldNotify: event?.notify === true || repeatedInvalid };
   });
   if (result.shouldNotify) sendTelegramSecurityAlert(result.record).catch(() => {});
@@ -530,6 +533,8 @@ async function sendTelegramSecurityAlert(record) {
   const labels = {
     happ_hwid_bound: "تم ربط جهاز Happ لأول مرة",
     happ_hwid_mismatch: "محاولة مشاركة اشتراك من جهاز آخر",
+    happ_site_key_device_mismatch: "محاولة استخدام كود موقع HAPP على جهاز ثانٍ",
+    happ_site_key_invalid_attempt: "محاولات إدخال أكواد HAPP غير صالحة",
     key_locked_another_device: "محاولة إدخال المفتاح من جهاز آخر",
     key_disabled: "تم إيقاف مفتاح",
     repeated_invalid_access: "تكررت محاولات وصول غير صالحة"
@@ -2631,7 +2636,7 @@ app.get("/api/admin/happ-site/keys", requireAuth("admin"), securityLimiter, asyn
     .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)))
     .map(key => ({
       id: key.id,
-      codePreview: "HAX-••••-••••-" + String(key.codeSuffix || "----"),
+      codePreview: "HAX-****-" + String(key.codeSuffix || "----"),
       codeSuffix: String(key.codeSuffix || "----"),
       durationMs: key.durationMs,
       durationLabel: key.durationLabel,
