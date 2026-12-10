@@ -532,6 +532,45 @@ HAX_NON_ROOT
 </div>
 </div>
 
+<div class="accordion-item" id="happSiteKeyAdmin">
+  <div class="accordion-header active" data-ui-click="toggleAccordion">
+    <span><span class="hax-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 10V7a5 5 0 0 1 10 0v3"/><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M12 14v3"/></svg></span> HAPP REDLINE · SITE ONLY KEYS</span>
+    <span class="accordion-icon">❯</span>
+  </div>
+  <div class="accordion-content show">
+    <div style="border:1px solid rgba(255,73,104,.25);background:rgba(120,5,28,.12);border-radius:12px;padding:12px;margin-bottom:12px;color:var(--text-muted);font-size:.78rem;line-height:1.7;">
+      إنشاء مفاتيح خاصة بموقع HAPP REDLINE فقط. لا تُضاف إلى مفاتيح HAX الرئيسية ولا تظهر في لوحة الموزعين.
+      <div style="font-family:'Orbitron',monospace;color:var(--accent-glow);font-weight:900;letter-spacing:1px;margin-top:4px;">HAX-XXXX-XXXX</div>
+    </div>
+    <label style="display:block;color:var(--accent-glow);font-size:.72rem;font-weight:800;margin-bottom:6px;">مدة صلاحية المفتاح — تبدأ عند أول تفعيل</label>
+    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <input id="happSiteDurationAmount" class="input-field" type="number" min="1" max="31536000" value="30" inputmode="numeric" aria-label="قيمة مدة مفتاح HAPP">
+      <select id="happSiteDurationUnit" class="input-field" aria-label="وحدة مدة مفتاح HAPP">
+        <option value="60000">دقائق</option><option value="3600000">ساعات</option><option value="86400000" selected>أيام</option>
+      </select>
+    </div>
+    <label style="display:block;color:var(--accent-glow);font-size:.72rem;font-weight:800;margin:8px 0 6px;">عدد الأكواد (1–50)</label>
+    <div style="display:flex;align-items:center;gap:9px;">
+      <input id="happSiteQuantity" class="input-field" type="number" min="1" max="50" value="1" inputmode="numeric" style="max-width:110px;">
+      <button class="btn-submit" id="createHappSiteKeysBtn" type="button" data-ui-click="createHappSiteKeys">✦ إنشاء أكواد HAPP</button>
+    </div>
+    <div id="happSiteCreatedKeys" class="hidden" style="margin-top:12px;padding:12px;border:1px solid rgba(0,230,118,.35);border-radius:12px;background:rgba(0,230,118,.06);">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+        <strong style="color:var(--success-green);font-size:.78rem;">الأكواد الجديدة — تظهر هنا مرة واحدة</strong>
+        <button class="btn-share-vibrant" type="button" data-act="copyhappall">نسخ الكل</button>
+      </div>
+      <div id="happSiteCreatedKeysList" style="display:flex;flex-direction:column;gap:7px;"></div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin:16px 0 8px;">
+      <strong style="font-size:.8rem;color:#fff;">إدارة مفاتيح هذا الموقع</strong>
+      <button class="btn-share-vibrant" type="button" data-ui-click="refreshHappSiteKeys">تحديث</button>
+    </div>
+    <div id="happSiteKeysList" style="max-height:340px;overflow-y:auto;display:flex;flex-direction:column;gap:8px;">
+      <div style="text-align:center;color:var(--text-muted);font-size:.8rem;">جارٍ تحميل مفاتيح HAPP...</div>
+    </div>
+  </div>
+</div>
+
 <div class="accordion-item">
 <div class="accordion-header active" data-ui-click="toggleAccordion">
 <span><span class="hax-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v14H4z"/><path d="M8 9h8M8 13h5M8 16h3"/></svg></span> KEY PRICE</span>
