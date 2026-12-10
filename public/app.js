@@ -153,7 +153,7 @@
     catch (e) { msg("خطأ: " + e.message, "var(--danger-red)"); }
   }
   async function loadAdminDashboard() {
-    const all = await Promise.all([api("/api/admin/overview"), api("/api/admin/resellers"), api("/api/admin/settings")]);
+    const all = await Promise.all([api("/api/admin/overview"), api("/api/admin/resellers"), api("/api/admin/settings"), api("/api/admin/happ-site/keys")]);
     const overview = all[0], settings = all[2];
     resellers = all[1].resellers || [];
     $("statResellers").textContent = overview.resellers || 0;
@@ -170,6 +170,83 @@
       '<option value="' + safe(r.id) + '">' + safe(r.label) + ' · ' + Number(r.balance || 0).toFixed(2) + '</option>'
     ).join("");
     $("selectAllCb").checked = false;
+    renderHappSiteKeys(all[3].keys || []);
+  }
+  function renderHappSiteKeys(keys) {
+    const container = $("happSiteKeysList");
+    if (!container) return;
+    if (!Array.isArray(keys) || !keys.length) {
+      container.innerHTML = '<div style="text-align:center;color:var(--text-muted);font-size:.8rem;">لا توجد أكواد مخصصة لموقع HAPP بعد.</div>';
+      return;
+    }
+    container.innerHTML = keys.map(key => {
+      const active = key.isActive === true && key.status !== "EXPIRED";
+      const status = key.status === "EXPIRED" ? "منتهي" : (key.isActive === false ? "موقوف" : (key.started ? "نشط" : "لم يبدأ"));
+      const expiry = key.expiresAt ? new Date(key.expiresAt).toLocaleString("ar-DZ") : "يبدأ عند أول استخدام";
+      return '<div style="background:rgba(3,4,7,.86);border:1px solid rgba(255,73,104,.2);padding:11px;border-radius:11px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+        '<div style="min-width:0"><div class="code-text" style="color:var(--accent-glow);">HAX-****-****-' + safe(key.codeSuffix || "----") + '</div>' +
+        '<div style="font-size:.7rem;color:var(--text-muted);margin-top:4px;">' + safe(key.durationLabel || "") + ' · ' + status + '</div>' +
+        '<div style="font-size:.68rem;color:var(--text-muted);">الانتهاء: ' + safe(expiry) + '</div></div>' +
+        '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
+        (key.status !== "EXPIRED" ? '<button class="btn-share-vibrant" type="button" data-act="togglehapp" data-id="' + safe(key.id) + '" data-active="' + String(!active) + '">' + (active ? "إيقاف" : "تفعيل") + '</button>' : '') +
+        '<button class="btn-trash" type="button" data-act="deletehapp" data-id="' + safe(key.id) + '">حذف</button></div></div>';
+    }).join("");
+  }
+  async function refreshHappSiteKeys() {
+    try {
+      const data = await api("/api/admin/happ-site/keys");
+      renderHappSiteKeys(data.keys || []);
+      msg("تم تحديث مفاتيح موقع HAPP.", "var(--success-green)");
+    } catch (e) { msg("تعذر تحميل مفاتيح HAPP: " + e.message, "var(--danger-red)"); }
+  }
+  async function createHappSiteKeys() {
+    const amount = Number($("happSiteDurationAmount").value);
+    const unit = Number($("happSiteDurationUnit").value);
+    const durationMs = amount * unit;
+    const quantity = Number.parseInt($("happSiteQuantity").value, 10);
+    if (!Number.isSafeInteger(durationMs) || durationMs < 1000 || durationMs > 31536000000) {
+      return msg("مدة مفتاح HAPP يجب أن تكون بين دقيقة واحدة و365 يوماً.", "var(--danger-red)");
+    }
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 50) {
+      return msg("كمية مفاتيح HAPP يجب أن تكون بين 1 و50.", "var(--danger-red)");
+    }
+    const button = $("createHappSiteKeysBtn");
+    button.disabled = true;
+    try {
+      const data = await api("/api/admin/happ-site/keys", {
+        method:"POST", body:JSON.stringify({durationMs, quantity})
+      });
+      const keys = Array.isArray(data.keys) ? data.keys : [];
+      $("happSiteCreatedKeysList").innerHTML = keys.map((key, index) =>
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;background:rgba(0,0,0,.4);padding:8px 10px;border-radius:9px;">' +
+        '<span class="code-text" style="color:#fff;">' + (index + 1) + '. ' + safe(key.code) + '</span>' +
+        '<button class="btn-share-vibrant" type="button" data-act="copyhapp" data-k="' + safe(key.code) + '">نسخ</button></div>'
+      ).join("");
+      $("happSiteCreatedKeys").classList.toggle("hidden", !keys.length);
+      $("happSiteQuantity").value = "1";
+      await refreshHappSiteKeys();
+      msg("تم إنشاء " + keys.length + " كود خاص بموقع HAPP.", "var(--success-green)");
+    } catch (e) {
+      msg("تعذر إنشاء مفاتيح HAPP: " + e.message, "var(--danger-red)");
+    } finally { button.disabled = false; }
+  }
+  async function toggleHappSiteKey(id, active) {
+    if (!id) return;
+    try {
+      await api("/api/admin/happ-site/keys/" + encodeURIComponent(id), {
+        method:"PATCH", body:JSON.stringify({isActive: active})
+      });
+      await refreshHappSiteKeys();
+      msg(active ? "تم تفعيل كود HAPP." : "تم إيقاف كود HAPP.", "var(--success-green)");
+    } catch (e) { msg("تعذر تغيير حالة كود HAPP: " + e.message, "var(--danger-red)"); }
+  }
+  async function deleteHappSiteKey(id) {
+    if (!id || !confirm("حذف كود HAPP هذا نهائياً؟")) return;
+    try {
+      await api("/api/admin/happ-site/keys/" + encodeURIComponent(id), {method:"DELETE"});
+      await refreshHappSiteKeys();
+      msg("تم حذف كود HAPP.", "var(--success-green)");
+    } catch (e) { msg("تعذر حذف كود HAPP: " + e.message, "var(--danger-red)"); }
   }
   async function deleteAllSystemKeys() {
     if (!confirm("حذف جميع مفاتيح النظام؟")) return;
@@ -263,6 +340,15 @@
     const el = event.target.closest("[data-act]");
     if (!el) return;
     if (el.dataset.act === "copykey") copyText(el.dataset.k);
+    else if (el.dataset.act === "copyhapp") copyText(el.dataset.k);
+    else if (el.dataset.act === "copyhappall") {
+      const codes = Array.from(document.querySelectorAll('#happSiteCreatedKeysList [data-act="copyhapp"]'))
+        .map(button => button.dataset.k).filter(Boolean);
+      if (codes.length) copyText(codes.join(String.fromCharCode(10)));
+      else msg("لا توجد أكواد HAPP لنسخها.", "var(--danger-red)");
+    }
+    else if (el.dataset.act === "togglehapp") toggleHappSiteKey(el.dataset.id, el.dataset.active === "true");
+    else if (el.dataset.act === "deletehapp") deleteHappSiteKey(el.dataset.id);
     else if (el.dataset.act === "sharekey") {
       const modal = $("shareKeyModal");
       modal.dataset.key = el.dataset.k || "";
@@ -309,6 +395,8 @@
   window.generateKeys = generateKeys;
   window.deleteAllResellerKeys = deleteAllResellerKeys;
   window.deleteAllSystemKeys = deleteAllSystemKeys;
+  window.createHappSiteKeys = createHappSiteKeys;
+  window.refreshHappSiteKeys = refreshHappSiteKeys;
   window.updateBasePrice = updateBasePrice;
   window.addNewReseller = addNewReseller;
   window.chargeResellerBalance = chargeResellerBalance;
