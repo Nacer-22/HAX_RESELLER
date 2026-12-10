@@ -184,7 +184,7 @@
       const status = key.status === "EXPIRED" ? "منتهي" : (key.isActive === false ? "موقوف" : (key.started ? "نشط" : "لم يبدأ"));
       const expiry = key.expiresAt ? new Date(key.expiresAt).toLocaleString("ar-DZ") : "يبدأ عند أول استخدام";
       return '<div style="background:rgba(3,4,7,.86);border:1px solid rgba(255,73,104,.2);padding:11px;border-radius:11px;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
-        '<div style="min-width:0"><div class="code-text" style="color:var(--accent-glow);">HAX-****-****-' + safe(key.codeSuffix || "----") + '</div>' +
+        '<div style="min-width:0"><div class="code-text" style="color:var(--accent-glow);">HAX-****-' + safe(key.codeSuffix || "----") + '</div>' +
         '<div style="font-size:.7rem;color:var(--text-muted);margin-top:4px;">' + safe(key.durationLabel || "") + ' · ' + status + '</div>' +
         '<div style="font-size:.68rem;color:var(--text-muted);">الانتهاء: ' + safe(expiry) + '</div></div>' +
         '<div style="display:flex;gap:6px;flex-wrap:wrap;">' +
