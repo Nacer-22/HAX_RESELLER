@@ -1385,8 +1385,21 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
       if (!raw.length) return res.status(400).json({ error: "الملف فارغ." });
       if (raw.length > SUBSCRIPTION_CONFIG_MAX_BYTES) return res.status(413).json({ error: "حجم الملف يتجاوز 4 ميغابايت." });
 
-      const current = await getGithubSubscriptionConfig();
-      const backupId = await saveEncryptedSubscriptionConfigBackup(current.content);
+      let parsedConfig;
+      try {
+        const decoded = new TextDecoder("utf-8", { fatal: true }).decode(raw);
+        parsedConfig = JSON.parse(decoded);
+      } catch {
+        return res.status(400).json({ error: "ملف 7WAY.json ليس JSON صالحاً بترميز UTF-8." });
+      }
+      if (!parsedConfig || typeof parsedConfig !== "object" || Array.isArray(parsedConfig) ||
+          !Array.isArray(parsedConfig.inbounds) || parsedConfig.inbounds.length < 1 ||
+          !Array.isArray(parsedConfig.outbounds) || parsedConfig.outbounds.length < 1 ||
+          !parsedConfig.outbounds.some(item => item && typeof item === "object" &&
+            typeof item.protocol === "string" && item.protocol.length > 0)) {
+        return res.status(400).json({ error: "بنية 7WAY.json غير صالحة: inbounds/outbounds مطلوبة." });
+      }
+
       const decodeHeader = (value, fallback) => {
         try { return decodeURIComponent(String(value || "")) || fallback; }
         catch { return fallback; }
@@ -1395,6 +1408,12 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
         .replace(/[\\/\u0000-\u001f]/g, "_").slice(0, 160);
       const originalMimeType = decodeHeader(req.get("x-hax-original-mime-type"), "application/octet-stream")
         .replace(/[\u0000-\u001f]/g, "").slice(0, 120);
+      if (originalFilename.toLowerCase() !== "7way.json") {
+        return res.status(400).json({ error: "يجب أن يكون اسم الملف 7WAY.json." });
+      }
+
+      const current = await getGithubSubscriptionConfig();
+      const backupId = await saveEncryptedSubscriptionConfigBackup(current.content);
 
       await fs.mkdir(SUBSCRIPTION_CONFIG_ACTIVE_DIR, { recursive: true });
       const temporaryFile = SUBSCRIPTION_CONFIG_ACTIVE_FILE + "." + crypto.randomBytes(6).toString("hex") + ".tmp";
@@ -1411,7 +1430,7 @@ app.put("/api/admin/subscription-config", requireAuth("admin"), securityLimiter,
         eventType: "subscription_config_replaced",
         targetType: "settings",
         targetId: "7WAY.json",
-        metadata: { sizeBytes: raw.length, source: "telegram_bot", storage: "railway_persistent" }
+        metadata: { sizeBytes: raw.length, source: "admin_dashboard", storage: "railway_persistent" }
       });
       res.setHeader("Cache-Control", "no-store");
       return res.json({
@@ -3131,9 +3150,14 @@ app.get("/api/private/subscription/:token", async (req, res) => {
     });
   }
   if (decision.status === "distribution_banned") {
-    return res.status(423).json({ ok: false, banned: true, reason: "subscription_distribution" });
+    return res.status(423).json({
+      ok: false, banned: true, reason: "subscription_distribution_banned",
+      message: "تم إيقاف هذا الاشتراك بعد اكتشاف محاولة فتح رابط الاشتراك من جهاز آخر. تواصل مع الإدارة."
+    });
   }
-  if (decision.status === "expired") return res.status(410).json({ ok: false, expired: true });
+  if (decision.status === "expired") {
+    return res.status(410).json({ ok: false, expired: true, reason: "code_expired", message: "انتهت صلاحية هذا الاشتراك." });
+  }
   if (decision.status === "maintenance") return res.status(503).type("text/plain").send("Le service est temporairement indisponible.");
   return res.json({
     ok: true,
